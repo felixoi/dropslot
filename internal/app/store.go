@@ -84,7 +84,8 @@ type store struct {
 	ready      string
 	now        func() time.Time
 	free       func() (int64, error)
-	finishing  chan struct{} // one file is hashed at a time
+	alive      func(owner string) bool // is this session still logged in?
+	finishing  chan struct{}           // one file is hashed at a time
 	finalizers sync.WaitGroup
 
 	mu      sync.Mutex
@@ -98,6 +99,7 @@ func openStore(cfg *config) (*store, error) {
 		partial:   filepath.Join(cfg.DataDir, "partial"),
 		ready:     filepath.Join(cfg.DataDir, "ready"),
 		now:       time.Now,
+		alive:     func(string) bool { return true },
 		finishing: make(chan struct{}, 1),
 		uploads:   map[string]*upload{},
 		files:     map[string]*diskMeta{},
@@ -225,6 +227,9 @@ func (s *store) find(owner, id string) (*upload, error) {
 func (s *store) writeChunk(owner, id string, n int, sum string, body io.Reader) error {
 	s.mu.Lock()
 	u, err := s.find(owner, id)
+	if err == nil && s.now().Sub(u.last) >= s.cfg.PartialTimeout {
+		err = errNotFound // overlapping bad pieces must not delay the cleanup
+	}
 	if err == nil && (n < 0 || n >= len(u.chunks)) {
 		err = errBadChunk
 	}
@@ -429,24 +434,13 @@ func (s *store) removeLocked(id string) error {
 	return nil
 }
 
-// abandon gives up a session's unfinished uploads; the next cleanup deletes them.
-func (s *store) abandon(owner string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, u := range s.uploads {
-		if u.owner == owner && u.state == stateUploading {
-			u.last = time.Time{}
-		}
-	}
-}
-
 // cleanup deletes abandoned uploads and files nobody fetched in time.
 func (s *store) cleanup() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
 	for id, u := range s.uploads {
-		if u.busy > 0 || u.state == stateFinishing || now.Sub(u.last) < s.cfg.PartialTimeout {
+		if u.busy > 0 || u.state == stateFinishing || now.Sub(u.last) < s.cfg.PartialTimeout && s.alive(u.owner) {
 			continue
 		}
 		if u.state == stateUploading {

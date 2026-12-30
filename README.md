@@ -26,6 +26,9 @@ DROPSLOT_PASSWORD_HASH=pbkdf2-sha256:600000:...
 DROPSLOT_DESTINATIONS=documents=Documents,cloud=My cloud
 DROPSLOT_TOKEN_SHA256_DOCUMENTS=<sha256 of the first token>
 DROPSLOT_TOKEN_SHA256_CLOUD=<sha256 of the second token>
+# For a proxy on the same machine that sets X-Forwarded-For; see "Behind a proxy"
+DROPSLOT_TRUSTED_PROXY=172.16.0.0/12
+DROPSLOT_CLIENT_IP_HEADER=X-Forwarded-For
 ```
 To encrypt a destination's files, create a key pair, add the **public** key to `.env`, and keep the private key for the fetching machine only:
 ```bash
@@ -36,7 +39,7 @@ DROPSLOT_PUBLIC_KEY_DOCUMENTS=<public key>
 ```
 Then start [`examples/compose.yml`](examples/compose.yml) behind an HTTPS reverse proxy. HTTPS is required: the login cookie is only sent over HTTPS (or to `localhost`), and requests that the proxy marks with `X-Forwarded-Proto: http` are redirected.
 
-The example trusts a proxy on the same machine that sets `X-Forwarded-For`. For any other proxy, change the two settings under [Behind a proxy](#behind-a-proxy).
+Then open the page, try a wrong password, and check the log: Dropslot warns if the settings [behind a proxy](#behind-a-proxy) don't fit.
 
 Use a long random password. Anyone who has it can fill the drop box up to its limits.
 
@@ -56,14 +59,18 @@ Every setting can also be read from a file by adding `_FILE` to its name.
 | `DROPSLOT_MAX_UPLOADS` | `8` | Unfinished uploads at once |
 | `DROPSLOT_MAX_FILES` | `5000` | Number of files |
 | `DROPSLOT_RETENTION` | `168h` | Files nobody fetched are deleted after this |
-| `DROPSLOT_PARTIAL_TIMEOUT` | `1h` | Abandoned uploads are deleted after this |
+| `DROPSLOT_PARTIAL_TIMEOUT` | `20m` | Abandoned uploads are deleted after this |
 | `DROPSLOT_SESSION_IDLE`, `DROPSLOT_SESSION_MAX` | `30m`, `12h` | Login lifetime without activity / in total |
 | `DROPSLOT_CHUNK_SIZE` | `8MiB` | Size of one piece, at most `64MiB` |
 | `DROPSLOT_TRUSTED_PROXY`, `DROPSLOT_CLIENT_IP_HEADER` | – | See below |
 | `DROPSLOT_LISTEN`, `DROPSLOT_DATA_DIR` | `:8080`, `/data` | |
 
 ### Behind a proxy
-Set `DROPSLOT_TRUSTED_PROXY` and `DROPSLOT_CLIENT_IP_HEADER`, or all visitors share one limit for wrong passwords and anyone can lock out everyone else. Dropslot logs a warning if they are missing. `DROPSLOT_TRUSTED_PROXY` is the proxy's host name, IP or network (CIDR); the header is ignored from anyone else. The proxy must set or append to the header itself.
+Set `DROPSLOT_TRUSTED_PROXY` and `DROPSLOT_CLIENT_IP_HEADER`, or all visitors share one limit for wrong passwords and anyone can lock out everyone else. Dropslot logs a warning if they are missing or don't match. A proxy on the same machine usually reaches the container from Docker's network `172.16.0.0/12`; the example only opens the port to this machine, so nobody else can use that address.
+
+HTTPS is only enforced if the proxy sends `X-Forwarded-Proto`. With two proxies in a row, the inner one must pass the header on unchanged, or browsers are redirected forever.
+
+`DROPSLOT_TRUSTED_PROXY` is the proxy's host name, IP or network (CIDR); the header is ignored from anyone else. The proxy must set or append to the header itself.
 
 | Proxy | `DROPSLOT_CLIENT_IP_HEADER` |
 |---|---|
@@ -81,7 +88,7 @@ DROPSLOT_TOKEN=<token of one destination>
 DROPSLOT_PRIVATE_KEY=<private key, if the destination has one>
 DROPSLOT_OUTPUT_DIR=/out
 ```
-It downloads every waiting file, checks and decrypts it, and deletes it on the server once it is safely in the folder. It never overwrites a file: a second `scan.pdf` becomes `scan (2).pdf`. Unfinished downloads are in the hidden folder `.dropslot` inside it. If something can't be verified, the file stays on the server and the command ends with an error. With a private key set, unencrypted files are refused. A file that its uploader encrypted wrongly is reported once and then skipped until it expires.
+It downloads every waiting file, checks and decrypts it, and deletes it on the server once it is safely in the folder. It never overwrites a file: a second `scan.pdf` becomes `scan (2).pdf`. Unfinished downloads are in the hidden folder `.dropslot` inside it. If something can't be verified, the file stays on the server and the command ends with an error. With a private key set, unencrypted files are refused. A file whose content was encrypted wrongly is reported once and then skipped until it expires. A file that doesn't fit the private key at all is reported on every run, because the key may be the problem. Watch for failed runs: files expire on the server.
 
 Names come from the uploader, so a file can also be a hidden one such as `.config`. Two optional settings protect the disk from a hacked server: `DROPSLOT_MAX_FILE_SIZE` (default `20GiB`) and `DROPSLOT_MIN_FREE_SPACE` (default `5GiB`, always left free).
 

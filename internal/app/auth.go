@@ -195,6 +195,20 @@ func (s *sessions) expired(x *session, now time.Time) bool {
 	return now.Sub(x.used) >= s.idle || now.Sub(x.created) >= s.max
 }
 
+// alive reports whether a session can still be used. The store calls it with
+// its own lock held, so sessions must never call the store.
+func (s *sessions) alive(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	for _, x := range s.byHash {
+		if x.id == id {
+			return !s.expired(x, now)
+		}
+	}
+	return false
+}
+
 func (s *sessions) get(r *http.Request) *session {
 	c, err := r.Cookie(cookieName)
 	if err != nil {
@@ -256,27 +270,35 @@ func (c *clientIP) of(r *http.Request) string {
 		return "unknown"
 	}
 	peer := ap.Addr().Unmap().WithZone("")
-	if c.header == "" && (r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("CF-Connecting-IP") != "") {
-		c.warn.Do(func() {
-			slog.Warn("behind a proxy, but DROPSLOT_TRUSTED_PROXY and DROPSLOT_CLIENT_IP_HEADER are not set: " +
-				"all visitors share one limit for wrong passwords")
-		})
-	}
-	if c.header != "" && c.trusted(r.Context(), peer) {
+	switch trusted := c.header != "" && c.trusted(r.Context(), peer); {
+	case trusted:
 		// Last entry of the last header line: the one the nearest proxy added.
+		last := ""
 		if v := r.Header.Values(c.header); len(v) > 0 {
-			last := v[len(v)-1]
+			last = v[len(v)-1]
 			last = strings.TrimSpace(last[strings.LastIndex(last, ",")+1:])
-			if a, err := netip.ParseAddr(last); err == nil {
-				peer = a.Unmap().WithZone("")
-			}
 		}
+		if a, err := netip.ParseAddr(last); err == nil {
+			peer = a.Unmap().WithZone("")
+		} else {
+			c.warnOnce("the trusted proxy sends no valid " + c.header)
+		}
+	case c.header != "" && r.Header.Get(c.header) != "":
+		c.warnOnce(c.header + " comes from " + peer.String() + ", which is not DROPSLOT_TRUSTED_PROXY")
+	case c.header == "" && (r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("CF-Connecting-IP") != ""):
+		c.warnOnce("DROPSLOT_TRUSTED_PROXY and DROPSLOT_CLIENT_IP_HEADER are not set")
 	}
 	if peer.Is6() { // one customer usually has a whole /64
 		p, _ := peer.Prefix(64)
 		return p.String()
 	}
 	return peer.String()
+}
+
+func (c *clientIP) warnOnce(why string) {
+	c.warn.Do(func() {
+		slog.Warn("proxy settings look wrong, visitors may share one limit for wrong passwords", "reason", why)
+	})
 }
 
 func (c *clientIP) trusted(ctx context.Context, peer netip.Addr) bool {

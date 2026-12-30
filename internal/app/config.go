@@ -95,7 +95,7 @@ func loadConfig(getenv func(string) string) (*config, error) {
 		MaxUploads:     count("MAX_UPLOADS", "8"),
 		MaxFiles:       count("MAX_FILES", "5000"),
 		Retention:      dur("RETENTION", "168h"),
-		PartialTimeout: dur("PARTIAL_TIMEOUT", "1h"),
+		PartialTimeout: dur("PARTIAL_TIMEOUT", "20m"),
 		SessionIdle:    dur("SESSION_IDLE", "30m"),
 		SessionMax:     dur("SESSION_MAX", "12h"),
 		TrustedProxy:   str("TRUSTED_PROXY", ""),

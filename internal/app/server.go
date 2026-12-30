@@ -38,7 +38,7 @@ type server struct {
 }
 
 func newServer(cfg *config, st *store) *server {
-	return &server{
+	s := &server{
 		cfg:      cfg,
 		store:    st,
 		sessions: &sessions{byHash: map[[32]byte]*session{}, idle: cfg.SessionIdle, max: cfg.SessionMax, now: time.Now},
@@ -47,6 +47,8 @@ func newServer(cfg *config, st *store) *server {
 		hashing:  make(chan struct{}, 1),
 		chunks:   &slots{used: map[string]int{}},
 	}
+	st.alive = s.sessions.alive
+	return s
 }
 
 func (s *server) handler() http.Handler {
@@ -231,10 +233,9 @@ func (s *server) setCookie(w http.ResponseWriter, value string, maxAge int) {
 	})
 }
 
-func (s *server) logout(w http.ResponseWriter, r *http.Request, sess *session) {
+func (s *server) logout(w http.ResponseWriter, r *http.Request, _ *session) {
 	s.sessions.drop(r)
-	s.store.abandon(sess.id)
-	s.store.cleanup()
+	s.store.cleanup() // frees the session's unfinished uploads
 	s.setCookie(w, "", -1)
 	w.WriteHeader(http.StatusNoContent)
 }

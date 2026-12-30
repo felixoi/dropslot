@@ -212,6 +212,7 @@ function showLogin(message = "") {
   $("drop").hidden = true;
   $("login").hidden = false;
   $("login-error").textContent = message;
+  $("summary").textContent = "";
   $("password").focus();
 }
 

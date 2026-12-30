@@ -271,6 +271,11 @@ func TestFetchUnreadableOnce(t *testing.T) {
 	if got := contents(t, f.dir); len(got) != 1 || got["good"] != "good" {
 		t.Fatalf("%v", got)
 	}
+	// The note is about this content only, not about whatever has this ID later.
+	os.WriteFile(f.note(u.ID), []byte("other hash"), 0o600)
+	if f.run(context.Background()) == nil {
+		t.Error("skipped because of a note about other content")
+	}
 	e.browser().want(204, "DELETE", "/fetch/v1/files/"+u.ID, nil, bearer(tokenA))
 	if err := f.run(context.Background()); err != nil {
 		t.Fatal(err)

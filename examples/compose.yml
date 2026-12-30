@@ -4,12 +4,6 @@ services:
     env_file: .env # see "Set up" in the README; chmod 600
     volumes: ["data:/data"]
     ports: ["127.0.0.1:8080:8080"] # put an HTTPS reverse proxy in front
-    environment:
-      # A proxy on this machine arrives from Docker's own network. The port above
-      # is only open to this machine, so nobody else can. Check the log for a
-      # warning and see "Behind a proxy" in the README.
-      DROPSLOT_TRUSTED_PROXY: 172.16.0.0/12
-      DROPSLOT_CLIENT_IP_HEADER: X-Forwarded-For
     restart: unless-stopped
     read_only: true
     cap_drop: [ALL]

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -122,12 +123,45 @@ func TestLogoutAndBadPiecesFreeSpace(t *testing.T) {
 
 	b = e.loggedIn()
 	_, id = b.begin("paperless", "a", 10)
-	for range 4 { // bad pieces don't keep an upload alive
+	for i, want := range []int{422, 422, 422, 404} { // bad pieces don't keep an upload alive
 		e.advance(e.cfg.PartialTimeout / 4)
-		if code := b.chunk(id, 0, []byte("wrong"), ""); code != 422 {
-			t.Fatalf("bad piece: %d", code)
+		if code := b.chunk(id, 0, []byte("wrong"), ""); code != want {
+			t.Fatalf("bad piece %d: %d", i, code)
 		}
 	}
 	e.srv.store.cleanup()
 	b.want(404, "GET", "/api/uploads/"+id, nil, nil)
+}
+
+// Uploads end with their session, also when it is replaced or expires, and a
+// piece that arrives late doesn't bring them back.
+func TestUploadsEndWithSession(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, nil)
+	b := e.loggedIn()
+	_, id := b.begin("paperless", "a", 10)
+	r, w := io.Pipe()
+	done := make(chan error)
+	owner := e.srv.store.uploads[id].owner
+	go func() { done <- e.srv.store.writeChunk(owner, id, 0, hexSum(make([]byte, 10)), r) }()
+	w.Write(make([]byte, 5))
+	b.want(204, "POST", "/api/logout", nil, nil)
+	w.Write(make([]byte, 5))
+	w.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	e.srv.store.cleanup()
+	b = e.loggedIn()
+	_, replaced := b.begin("paperless", "a", 10)
+	b.tryLogin(testPassword)
+	_, kept := b.begin("paperless", "a", 10)
+	e.srv.store.cleanup()
+	if u := e.srv.store.uploads; u[id] != nil || u[replaced] != nil || u[kept] == nil {
+		t.Errorf("%v", u)
+	}
+	e.advance(e.cfg.PartialTimeout)
+	if code := b.chunk(kept, 0, make([]byte, 10), hexSum(make([]byte, 10))); code != 404 {
+		t.Errorf("piece for an abandoned upload: %d", code)
+	}
 }

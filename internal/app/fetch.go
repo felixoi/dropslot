@@ -29,6 +29,12 @@ import (
 // about files that can never be read (<id>.unreadable).
 const workDir = ".dropslot"
 
+// One run ends at some point, whatever the server does.
+const (
+	maxRunTime  = 24 * time.Hour
+	maxRunFiles = 10_000
+)
+
 var fileID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 // fetcher empties one destination into a folder. It doesn't trust the server:
@@ -139,9 +145,15 @@ func (f *fetcher) run(ctx context.Context) error {
 		}
 	}
 
+	ctx, cancel := context.WithTimeout(ctx, maxRunTime)
+	defer cancel()
 	files, err := f.list(ctx)
 	if err != nil {
 		return fmt.Errorf("list files: %w", err)
+	}
+	if len(files) > maxRunFiles {
+		slog.Warn("too many files, fetching only the oldest", "count", len(files))
+		files = files[:maxRunFiles]
 	}
 	for _, e := range old { // forget notes about files that are gone
 		id, ok := strings.CutSuffix(e.Name(), ".unreadable")
@@ -152,7 +164,7 @@ func (f *fetcher) run(ctx context.Context) error {
 	failed := 0
 	for _, file := range files {
 		if fileID.MatchString(file.ID) {
-			if _, err := os.Lstat(f.note(file.ID)); err == nil {
+			if sum, err := os.ReadFile(f.note(file.ID)); err == nil && string(sum) == file.SHA256 {
 				slog.Warn("skipped: this file can't be decrypted and will expire on the server", "id", file.ID)
 				continue
 			}
@@ -296,7 +308,7 @@ func (f *fetcher) download(ctx context.Context, file storedFile, o *opener, temp
 	}
 	if unreadable {
 		// Exactly what was uploaded: downloading it again can't help.
-		if err := os.WriteFile(f.note(file.ID), nil, 0o600); err != nil {
+		if err := os.WriteFile(f.note(file.ID), []byte(file.SHA256), 0o600); err != nil {
 			return err
 		}
 		return err
