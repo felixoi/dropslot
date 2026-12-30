@@ -51,9 +51,9 @@ a { color: var(--accent); }
 /* A slot. A sheet of paper stands in it and is cut off at its lower edge. */
 .slot {
   position: relative; display: block; width: min(100%, 17rem); height: .75rem; margin: .5rem auto 1.75rem;
-  background: #032823; border-radius: 1rem; transition: height .3s;
+  background: #06403a; border-radius: 1rem; transition: height .3s, background .3s;
 }
-.slot.shut { height: .25rem; }
+.slot.shut { width: 4rem; height: .25rem; background: #86efd5; }
 .slot:has(i) { margin-top: 6.5rem; }
 .slot i { position: absolute; bottom: .3rem; left: 50%; width: 9.5rem; height: 6rem; transform: translateX(-50%); overflow: hidden; }
 .slot i::before {
