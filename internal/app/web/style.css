@@ -76,7 +76,7 @@ input[type=password], input[type=text] {
   background: var(--field); border: 1px solid var(--line); border-radius: .85rem;
 }
 @media (prefers-color-scheme: dark) {
-  .box input { color: #fff; background: #0a4740; border-color: #ffffff2e; }
+  .box input { color: #fff; background: #0a4740; border-color: #06322d; }
 }
 button, .button {
   display: inline-block; padding: .8rem 1.5rem; font: inherit; font-weight: 600; text-decoration: none; cursor: pointer;
