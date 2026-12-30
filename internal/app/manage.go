@@ -26,7 +26,7 @@ import (
 // always as a whole, so the two can't drift apart.
 
 const (
-	minPasswordSize = 12
+	minPasswordSize = 10
 	resendAfter     = 15 * time.Minute // in case the public server lost its data
 	stateCookie     = "__Host-dropslot-login"
 )

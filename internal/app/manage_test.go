@@ -205,7 +205,10 @@ func TestTurnOnChangeAndOff(t *testing.T) {
 	if _, out := v.call("GET", "/api/info", ""); !strings.Contains(out, `"on":false`) || !strings.Contains(out, `"Documents"`) {
 		t.Errorf("%s", out)
 	}
-	for bad, why := range map[string]string{"short": "12 characters", "ANNA is my name": "username", strings.Repeat("x", 2000): "too long"} {
+	if err := checkPassword("anna", "ten chars!"); err != nil {
+		t.Errorf("10 characters: %v", err)
+	}
+	for bad, why := range map[string]string{"nine char": "10 characters", "ANNA is my name": "username", strings.Repeat("x", 2000): "too long"} {
 		if code, out := v.call("POST", "/api/on", `{"password":"`+bad+`"}`); code != 400 || !strings.Contains(out, why) {
 			t.Errorf("%.20s: %d %s", bad, code, out)
 		}
