@@ -82,7 +82,7 @@ button, .button {
 button:hover { background: color-mix(in srgb, var(--accent), var(--text) 15%); }
 .box button, .box .button { color: #053b34; background: #86efd5; }
 .box button:hover, .box .button:hover, #zone:hover .button { background: #b5f7e6; }
-#login h2, #signed-out h2 { margin-bottom: 1rem; font-size: 1.6rem; text-align: center; }
+#login h2, #signed-out h2 { margin-bottom: 1.25rem; font-size: 1.6rem; text-align: center; }
 #login button { width: 100%; }
 button:disabled { opacity: .55; cursor: default; }
 button.quiet, button.quiet:hover { padding: .25rem 0; color: inherit; background: none; font-weight: 400; text-decoration: underline; text-underline-offset: .2em; }
