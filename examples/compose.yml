@@ -1,0 +1,15 @@
+services:
+  dropslot:
+    image: ghcr.io/felixoi/dropslot:latest # better: a fixed version with its digest
+    env_file: .env # see "Set up" in the README; chmod 600
+    volumes: ["data:/data"]
+    ports: ["127.0.0.1:8080:8080"] # put an HTTPS reverse proxy in front
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    pids_limit: 64
+
+volumes:
+  data:

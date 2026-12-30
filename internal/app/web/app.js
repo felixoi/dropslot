@@ -1,0 +1,252 @@
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const PARALLEL = 3; // pieces of one file at the same time
+const TRIES = 8; // per piece, with growing pauses: about two minutes in total
+const STALL = 60_000;
+
+let session = null; // { csrf, destinations, chunkSize, maxFileSize }
+const queue = [];
+let running = false;
+
+class HttpError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+async function api(method, path, body) {
+  const headers = { "Content-Type": "application/json" };
+  if (session) headers["X-CSRF-Token"] = session.csrf;
+  const res = await fetch(path, { method, headers, body: body && JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new HttpError(res.status, data.error || `server error ${res.status}`);
+  return data;
+}
+
+// Repeats what may work next time: network trouble, server errors, busy.
+async function retry(work) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await work();
+    } catch (err) {
+      const status = err.status ?? 0;
+      const temporary = err instanceof HttpError && (status === 0 || status >= 500 && status !== 507 || [408, 409, 422, 429].includes(status));
+      if (!temporary && !(err instanceof TypeError) || attempt === TRIES) throw err;
+      await sleep(Math.min(1000 * 2 ** (attempt - 1), 30_000));
+    }
+  }
+}
+
+// XMLHttpRequest, because fetch can't report upload progress.
+function putChunk(url, data, sum, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let timer;
+    const alive = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => xhr.abort(), STALL);
+    };
+    xhr.open("PUT", url);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.setRequestHeader("X-CSRF-Token", session.csrf);
+    xhr.setRequestHeader("X-Chunk-SHA256", sum);
+    xhr.upload.onprogress = (e) => { alive(); onProgress(e.loaded); };
+    xhr.onloadend = () => {
+      clearTimeout(timer);
+      if (xhr.status >= 200 && xhr.status < 300) return resolve();
+      onProgress(0);
+      let message = xhr.status ? `server error ${xhr.status}` : "connection lost";
+      try { message = JSON.parse(xhr.responseText).error || message; } catch { /* not JSON */ }
+      reject(new HttpError(xhr.status, message));
+    };
+    alive();
+    xhr.send(data);
+  });
+}
+
+async function sha256(buffer) {
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", buffer));
+  return Array.from(hash, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function send(item) {
+  const { file } = item;
+  if (file.size > session.maxFileSize) throw new Error(`larger than ${size(session.maxFileSize)}`);
+  // Fails here for folders and unreadable files, before anything is reserved.
+  await file.slice(0, 1).arrayBuffer().catch(() => { throw new Error("can't be read (folders don't work)"); });
+  const { id } = await retry(() => api("POST", "/api/uploads", { destination: item.destination, name: file.name, size: file.size }));
+
+  const count = Math.ceil(file.size / session.chunkSize);
+  const sent = new Array(count).fill(0);
+  let next = 0;
+  let stop = false;
+  const worker = async () => {
+    while (next < count && !stop) {
+      const n = next++;
+      const start = n * session.chunkSize;
+      const data = await file.slice(start, start + session.chunkSize).arrayBuffer()
+        .catch(() => { throw new Error("the file changed or can't be read any more"); });
+      const sum = await sha256(data);
+      const progress = (bytes) => {
+        sent[n] = Math.min(bytes, data.byteLength);
+        item.show("uploading", sent.reduce((a, b) => a + b, 0));
+      };
+      await retry(() => putChunk(`/api/uploads/${id}/chunks/${n}`, data, sum, progress));
+      progress(data.byteLength);
+    }
+  };
+  await Promise.all(Array.from({ length: PARALLEL }, () => worker().catch((err) => { stop = true; throw err; })));
+
+  item.show("checking", file.size);
+  let { state } = await retry(() => api("POST", `/api/uploads/${id}/finish`));
+  while (state === "finishing") {
+    await sleep(1000);
+    ({ state } = await retry(() => api("GET", `/api/uploads/${id}`)));
+  }
+  if (state !== "done") throw new Error("the server couldn't store the file");
+}
+
+async function run() {
+  if (running) return;
+  running = true;
+  // Keeps a phone awake; not available everywhere, and not needed.
+  const lock = await navigator.wakeLock?.request("screen").catch(() => null);
+  while (queue.length) {
+    const item = queue.shift();
+    summary();
+    try {
+      await send(item);
+      item.show("done", item.file.size);
+    } catch (err) {
+      item.show("failed", 0, err instanceof TypeError ? "connection lost" : err.message);
+      if (err.status === 401) {
+        for (const waiting of queue.splice(0)) waiting.show("failed", 0, "not sent: logged out");
+        showLogin("Your session ended. Enter the password and add the failed files again.");
+      }
+    }
+  }
+  lock?.release();
+  running = false;
+  summary();
+}
+
+function add(files) {
+  const choice = document.querySelector("#destinations input:checked");
+  if (!choice) return;
+  for (const file of files) queue.push(makeItem(file, choice.value, choice.dataset.label));
+  run();
+}
+
+function makeItem(file, destination, label) {
+  const li = document.createElement("li");
+  const name = Object.assign(document.createElement("div"), { className: "name", textContent: file.name });
+  const bar = Object.assign(document.createElement("progress"), { max: Math.max(file.size, 1), value: 0 });
+  bar.setAttribute("aria-label", file.name);
+  const state = Object.assign(document.createElement("div"), { className: "state" });
+  const left = document.createElement("span");
+  const right = Object.assign(document.createElement("span"), { textContent: size(file.size) });
+  state.append(left, right);
+  li.append(name, bar, state);
+  $("files").prepend(li);
+  const item = {
+    file,
+    destination,
+    show(kind, bytes, message) {
+      li.className = kind;
+      bar.value = bytes;
+      const percent = Math.floor(100 * bytes / Math.max(file.size, 1));
+      left.textContent = {
+        waiting: `Waiting, for ${label}`,
+        uploading: `Sending to ${label}, ${percent}%`,
+        checking: "Checking the file",
+        done: `Delivered to the ${label} drop box`,
+        failed: `Not sent: ${message}`,
+      }[kind];
+    },
+  };
+  item.show("waiting", 0);
+  return item;
+}
+
+function size(bytes) {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (bytes >= 1024 && i < units.length - 1) { bytes /= 1024; i++; }
+  return `${bytes.toFixed(bytes < 10 && i > 0 ? 1 : 0)} ${units[i]}`;
+}
+
+function summary() {
+  const n = queue.length;
+  $("summary").textContent = running ? `Keep this page open.${n ? ` ${n} waiting.` : ""}` : "";
+  $("logout").disabled = running;
+}
+
+function showLogin(message = "") {
+  session = null;
+  $("drop").hidden = true;
+  $("login").hidden = false;
+  $("login-error").textContent = message;
+  $("password").focus();
+}
+
+function showDrop(info) {
+  session = info;
+  const box = $("destinations");
+  box.querySelectorAll("label").forEach((label) => label.remove());
+  info.destinations.forEach((d, i) => {
+    const label = document.createElement("label");
+    const input = Object.assign(document.createElement("input"), { type: "radio", name: "destination", value: d.id, checked: i === 0 });
+    input.dataset.label = d.label;
+    label.append(input, d.label);
+    box.append(label);
+  });
+  box.hidden = info.destinations.length < 2;
+  $("limit").textContent = `Up to ${size(info.maxFileSize)} per file`;
+  $("login").hidden = true;
+  $("drop").hidden = false;
+}
+
+$("login").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const button = e.target.querySelector("button");
+  button.disabled = true;
+  $("login-error").textContent = "";
+  try {
+    showDrop(await api("POST", "/api/login", { password: $("password").value }));
+    $("password").value = "";
+  } catch (err) {
+    $("login-error").textContent = err instanceof TypeError ? "No connection to the server." : err.message;
+    $("password").select();
+  } finally {
+    button.disabled = false;
+  }
+});
+$("logout").addEventListener("click", async () => {
+  await api("POST", "/api/logout").catch(() => {});
+  $("files").replaceChildren();
+  showLogin();
+});
+$("picker").addEventListener("change", (e) => {
+  add([...e.target.files]);
+  e.target.value = "";
+});
+// Files dropped next to the box must not replace the page.
+addEventListener("dragover", (e) => {
+  e.preventDefault();
+  $("zone").classList.add("over");
+});
+addEventListener("dragleave", (e) => { if (!e.relatedTarget) $("zone").classList.remove("over"); });
+addEventListener("drop", (e) => {
+  e.preventDefault();
+  $("zone").classList.remove("over");
+  if (session) add([...e.dataTransfer.files]);
+});
+addEventListener("beforeunload", (e) => { if (running) e.preventDefault(); });
+
+api("GET", "/api/info").then((info) => {
+  $("title").textContent = document.title = info.title;
+  info.session ? showDrop(info.session) : showLogin();
+}, () => showLogin("No connection to the server."));
