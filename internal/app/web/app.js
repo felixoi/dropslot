@@ -87,7 +87,7 @@ async function send(item) {
   const label = sealer
     ? { envelope: await sealer.envelope({ name: shorten(file.name), size: file.size, piece: step }) }
     : { name: file.name };
-  const { id } = await retry(() => api("POST", "/api/uploads", { destination: item.destination.id, size: total, ...label }));
+  const { id } = await retry(() => api("POST", "/api/uploads", { destination: item.destination.id, publicKey: key, size: total, ...label }));
 
   const sent = new Array(count).fill(0);
   let next = 0;

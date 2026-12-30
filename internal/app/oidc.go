@@ -39,11 +39,13 @@ type oidcProvider struct {
 type oidcLogin struct {
 	nonce, verifier string
 	started         time.Time
+	client          string
 }
 
 const (
-	loginTime  = 10 * time.Minute // to enter a password and a second factor
-	maxPending = 1000
+	loginTime           = 10 * time.Minute // to enter a password and a second factor
+	maxPending          = 1000
+	maxPendingPerClient = 20
 )
 
 func secureURL(raw string) bool {
@@ -93,23 +95,34 @@ func (c *oidcClient) discover(ctx context.Context) (*oidcProvider, error) {
 }
 
 // begin returns the state, which the browser must bring back, and where to send it.
-func (c *oidcClient) begin(ctx context.Context) (state, address string, err error) {
+func (c *oidcClient) begin(ctx context.Context, client string) (state, address string, err error) {
 	p, err := c.discover(ctx)
 	if err != nil {
 		return "", "", err
 	}
 	state = randomToken()
-	login := oidcLogin{nonce: randomToken(), verifier: randomToken(), started: c.now()}
+	login := oidcLogin{nonce: randomToken(), verifier: randomToken(), started: c.now(), client: client}
 	c.mu.Lock()
-	oldest := ""
+	// A client that opens too many ends its own oldest one, not somebody else's.
+	oldest, ownOldest, own := "", "", 0
 	for s, l := range c.pending {
 		if c.now().Sub(l.started) >= loginTime {
 			delete(c.pending, s)
-		} else if oldest == "" || l.started.Before(c.pending[oldest].started) {
+			continue
+		}
+		if oldest == "" || l.started.Before(c.pending[oldest].started) {
 			oldest = s
 		}
+		if l.client == client {
+			own++
+			if ownOldest == "" || l.started.Before(c.pending[ownOldest].started) {
+				ownOldest = s
+			}
+		}
 	}
-	if len(c.pending) >= maxPending {
+	if own >= maxPendingPerClient {
+		delete(c.pending, ownOldest)
+	} else if len(c.pending) >= maxPending {
 		delete(c.pending, oldest)
 	}
 	c.pending[state] = login

@@ -111,6 +111,7 @@ type manager struct {
 	given         map[string]access // by username
 	version, sent int               // equal: the public server has everything
 	sentAt        time.Time
+	problem       string // why the last sending failed
 }
 
 func newManager(cfg *manageConfig) (*manager, error) {
@@ -168,22 +169,12 @@ func Manage() error {
 
 // work repeats what failed, every minute.
 func (m *manager) work(ctx context.Context) {
-	last := ""
 	for {
 		m.mu.Lock()
 		due := m.sent != m.version || m.now().Sub(m.sentAt) >= resendAfter
 		m.mu.Unlock()
 		if due {
-			text := ""
-			if err := m.send(ctx); err != nil {
-				text = err.Error()
-			}
-			if text != last && text != "" {
-				slog.Error("could not send the users to the public server, trying again every minute", "err", text)
-			} else if text != last {
-				slog.Info("the public server has all users again")
-			}
-			last = text
+			m.trySend(ctx)
 		}
 		select {
 		case <-time.After(time.Minute):
@@ -191,6 +182,23 @@ func (m *manager) work(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// trySend logs when sending starts to fail, and when it works again.
+func (m *manager) trySend(ctx context.Context) {
+	text := ""
+	if err := m.send(ctx); err != nil {
+		text = err.Error()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if text != m.problem && text != "" {
+		slog.Error("could not send the users to the public server, so people who were removed or turned it off may still "+
+			"have access there; trying again every minute", "err", text)
+	} else if text != m.problem {
+		slog.Info("the public server has all users again")
+	}
+	m.problem = text
 }
 
 // send gives the public server the complete list. People who turned access off
@@ -243,9 +251,7 @@ func (m *manager) update(ctx context.Context, change func(map[string]access)) er
 	m.given = next
 	m.version++
 	m.mu.Unlock()
-	if err := m.send(ctx); err != nil {
-		slog.Error("could not send the users to the public server, trying again every minute", "err", err)
-	}
+	m.trySend(context.WithoutCancel(ctx)) // also if the browser goes away
 	return nil
 }
 
@@ -262,7 +268,7 @@ func (m *manager) handler() http.Handler {
 }
 
 func (m *manager) login(w http.ResponseWriter, r *http.Request) {
-	state, address, err := m.oidc.begin(r.Context())
+	state, address, err := m.oidc.begin(r.Context(), m.client.of(r))
 	if err != nil {
 		slog.Error("login doesn't work", "err", err)
 		http.Redirect(w, r, "/?error=provider", http.StatusSeeOther)
@@ -294,7 +300,8 @@ func (m *manager) callback(w http.ResponseWriter, r *http.Request) {
 		back("again")
 		return
 	}
-	if name = foldName(name); m.listed(name) == nil {
+	// Exactly as listed: "Anna" or a lookalike could be another account than "anna".
+	if m.listed(name) == nil {
 		slog.Warn("login by someone who isn't listed", "user", name)
 		back("refused")
 		return

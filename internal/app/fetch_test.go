@@ -21,14 +21,15 @@ func (e *env) fetcher(token string, key hpke.PrivateKey) *fetcher {
 	c := *e.ts.Client()
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &fetcher{base: e.ts.URL, token: token, dir: e.t.TempDir(), key: key, client: &c, stall: 10 * time.Second,
-		maxSize: 1 << 20, free: func() (int64, error) { return 1 << 30, nil }}
+		maxSize: 1 << 20, free: func() (int64, error) { return 1 << 30, nil },
+		inodes: func() (uint64, uint64, error) { return 0, 0, nil }}
 }
 
 func (b *browser) uploadSealed(public, name string, data []byte) string {
 	b.t.Helper()
 	piece := b.cfg.ChunkSize - sealOverhead
 	envelope, content := seal(b.t, public, sealedMeta{name, int64(len(data)), piece}, data)
-	in, _ := json.Marshal(map[string]any{"destination": "paperless", "envelope": envelope, "size": len(content)})
+	in, _ := json.Marshal(map[string]any{"destination": "paperless", "publicKey": public, "envelope": envelope, "size": len(content)})
 	var u struct{ ID string }
 	json.Unmarshal(b.want(201, "POST", "/api/uploads", bytes.NewReader(in), nil), &u)
 	for n := 0; n*int(b.cfg.ChunkSize) < len(content); n++ {
@@ -252,7 +253,7 @@ func TestFetchUnreadableOnce(t *testing.T) {
 	b := e.loggedIn()
 	envelope, content := seal(t, public, sealedMeta{"a", 500, 100}, randomBytes(500))
 	content[len(content)-1] ^= 1
-	in, _ := json.Marshal(map[string]any{"destination": "paperless", "envelope": envelope, "size": len(content)})
+	in, _ := json.Marshal(map[string]any{"destination": "paperless", "publicKey": public, "envelope": envelope, "size": len(content)})
 	var u struct{ ID string }
 	json.Unmarshal(b.want(201, "POST", "/api/uploads", bytes.NewReader(in), nil), &u)
 	b.chunk(u.ID, 0, content, hexSum(content))
@@ -301,5 +302,28 @@ func TestFetchLimits(t *testing.T) {
 	}
 	if len(contents(t, f.dir)) != 1 {
 		t.Error("not fetched")
+	}
+	e.loggedIn().upload("paperless", "b", nil)
+	f.inodes = func() (uint64, uint64, error) { return 4, 100, nil }
+	if err := f.run(context.Background()); err == nil || !strings.Contains(err.Error(), "not fetched") {
+		t.Errorf("almost no inodes left: %v", err)
+	}
+	f.inodes = func() (uint64, uint64, error) { return 5, 100, nil }
+	if err := f.run(context.Background()); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestFetchList(t *testing.T) {
+	t.Parallel()
+	for list, want := range map[string]int{
+		`{"files":[]}`: 0, `{"files":[{"id":"a"},{"id":"b"}]}`: 2,
+		`{"files":[` + strings.Repeat(`{},`, 3*maxRunFiles): maxRunFiles, // stops before the missing end
+		`{"files":[{"id":"a"}`:                              -1, `{"files":[{"id":"a"},`: -1, `{"files":null}`: -1, `[]`: -1, `{"error":"x"}`: -1, ``: -1,
+	} {
+		files, err := readList(strings.NewReader(list))
+		if (err != nil) != (want < 0) || err == nil && len(files) != want {
+			t.Errorf("%.30s: %d files, %v", list, len(files), err)
+		}
 	}
 }

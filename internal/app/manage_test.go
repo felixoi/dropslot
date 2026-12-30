@@ -327,13 +327,16 @@ func TestBothSidesSurviveRestarts(t *testing.T) {
 func TestHomeLogin(t *testing.T) {
 	t.Parallel()
 	e, p := newManagedEnv(t), newProvider(t)
-	h := newHome(t, e, p, "anna")
+	h := newHome(t, e, p, "anna", "kim")
 	for name, c := range map[string]struct {
 		set  func()
 		want string
 	}{
 		"fine":           {func() {}, ""},
 		"not listed":     {func() { p.user = "ben" }, "refused"},
+		"capital letter": {func() { p.user = "Anna" }, "refused"},
+		"space":          {func() { p.user = "anna " }, "refused"},
+		"lookalike":      {func() { p.user = "\u212Aim" }, "refused"}, // the Kelvin sign, k in lower case
 		"refused":        {func() { p.refuse = true }, "refused"},
 		"other nonce":    {func() { p.claims = func(c map[string]any) { c["nonce"] = "x" } }, "again"},
 		"other audience": {func() { p.claims = func(c map[string]any) { c["aud"] = "other" } }, "again"},
@@ -446,6 +449,81 @@ func TestGuessLimitPerUser(t *testing.T) {
 	}
 	if !try(1001, "ben") {
 		t.Error("others are blocked too")
+	}
+}
+
+func TestGuessLimitPerNetwork(t *testing.T) {
+	t.Parallel()
+	s := newManagedEnv(t).srv
+	try := func(client, name string) bool { return s.guess(httptest.NewRecorder(), client, name) != nil }
+	for i := range 1000 { // one IPv6 customer with many /64 networks
+		if got := try(fmt.Sprintf("2001:db8:1:%x::/64", i), "anna"); got != (i < guessesPerNet) {
+			t.Fatalf("guess %d: %v", i, got)
+		}
+	}
+	if n := len(s.guesses.attempts); n != guessesPerNet {
+		t.Errorf("refused attempts count: %d", n)
+	}
+	if !try("2001:db8:2:1::/64", "anna") || !try("203.0.113.9", "anna") {
+		t.Error("others are blocked too")
+	}
+}
+
+func TestPendingLoginsPerClient(t *testing.T) {
+	t.Parallel()
+	h := newHome(t, newManagedEnv(t), newProvider(t), "anna")
+	state, _, err := h.m.oidc.begin(context.Background(), "someone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 * maxPending {
+		h.m.oidc.begin(context.Background(), "attacker")
+	}
+	if _, ok := h.m.oidc.pending[state]; !ok || len(h.m.oidc.pending) != 1+maxPendingPerClient {
+		t.Errorf("login still there: %v, %d open", ok, len(h.m.oidc.pending))
+	}
+}
+
+func TestDestinationChangesHands(t *testing.T) {
+	t.Parallel()
+	e := newManagedEnv(t)
+	list := func(owner string) {
+		t.Helper()
+		members := []member{{Username: "anna", PasswordHash: testHash}, {Username: "ben", PasswordHash: testHash}}
+		for i := range members {
+			members[i].Destinations = []memberDestination{{ID: members[i].Username, Label: "Own", TokenSHA256: hexSum([]byte(members[i].Username))}}
+			if members[i].Username == owner {
+				members[i].Destinations = append(members[i].Destinations, memberDestination{ID: "scans", Label: "Scans", TokenSHA256: hexSum([]byte("scans-" + owner))})
+			}
+		}
+		raw, _ := json.Marshal(members)
+		e.browser().want(204, "PUT", "/manage/v1/users", bytes.NewReader(raw), bearer(manageToken))
+	}
+	list("anna")
+	b := e.browser()
+	if code := b.userLogin("anna", testPassword); code != 200 {
+		t.Fatal(code)
+	}
+	id := b.upload("scans", "private.pdf", []byte("a"))
+	_, open := b.begin("scans", "late.pdf", 0)
+	list("ben")
+	if code, out, _ := b.do("POST", "/api/uploads/"+open+"/finish", nil, nil); code != 409 || !strings.Contains(string(out), "destination changed") {
+		t.Errorf("finished for a withdrawn destination: %d %s", code, out)
+	}
+	e.start() // the owner is stored with the file
+	if files := e.listed("scans-ben"); len(files) != 0 {
+		t.Errorf("the new owner sees %v", files)
+	}
+	for _, method := range []string{"GET", "DELETE"} {
+		e.browser().want(404, method, "/fetch/v1/files/"+id, nil, bearer("scans-ben"))
+	}
+	list("anna")
+	if len(e.listed("scans-anna")) != 1 {
+		t.Error("file is lost")
+	}
+	e.srv.store.files[id].Owner = "" // stored by an older version
+	if len(e.listed("scans-anna")) != 1 {
+		t.Error("older file is lost")
 	}
 }
 

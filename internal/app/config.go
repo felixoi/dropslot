@@ -1,6 +1,7 @@
 package app
 
 import (
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -157,10 +158,11 @@ type destinationSet struct {
 	errs   []error
 	ids    map[string]bool
 	tokens map[[32]byte]bool
+	keys   map[string]bool // decoded
 }
 
 func newDestinationSet() *destinationSet {
-	return &destinationSet{ids: map[string]bool{}, tokens: map[[32]byte]bool{}}
+	return &destinationSet{ids: map[string]bool{}, tokens: map[[32]byte]bool{}, keys: map[string]bool{}}
 }
 
 func (s *destinationSet) add(d destination, tokenSHA256 string) {
@@ -173,6 +175,12 @@ func (s *destinationSet) add(d destination, tokenSHA256 string) {
 		if err := parsePublicKey(d.PublicKey); err != nil {
 			s.errs = append(s.errs, fmt.Errorf("public key of %s: %w", d.ID, err))
 		}
+		// With the same key, a hacked server could swap files between them unnoticed.
+		raw, _ := base64.RawURLEncoding.DecodeString(d.PublicKey)
+		if s.keys[string(raw)] {
+			s.errs = append(s.errs, fmt.Errorf("every destination needs its own key pair, also %s", d.ID))
+		}
+		s.keys[string(raw)] = true
 	}
 	var err error
 	if d.tokenHash, err = parseSHA256(tokenSHA256); err != nil {

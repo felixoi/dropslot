@@ -167,7 +167,15 @@ func TestServerRequiresEncryption(t *testing.T) {
 		{"paperless", "", envelope, 201},
 		{"my-cloud", "a", "", 201},
 	} {
-		in, _ := json.Marshal(map[string]any{"destination": c.dest, "name": c.name, "envelope": c.envelope, "size": 17})
+		key := map[string]string{"paperless": public}[c.dest]
+		in, _ := json.Marshal(map[string]any{"destination": c.dest, "publicKey": key, "name": c.name, "envelope": c.envelope, "size": 17})
 		b.want(c.want, "POST", "/api/uploads", bytes.NewReader(in), nil)
+	} // A page that was open while the key was replaced still uses the old one.
+	_, old := newTestKey(t)
+	for _, key := range []string{old, ""} {
+		in, _ := json.Marshal(map[string]any{"destination": "paperless", "publicKey": key, "envelope": envelope, "size": 17})
+		if out := b.want(400, "POST", "/api/uploads", bytes.NewReader(in), nil); !strings.Contains(string(out), "reload") {
+			t.Errorf("%s", out)
+		}
 	}
 }

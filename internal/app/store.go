@@ -29,6 +29,7 @@ var (
 	errBusy       = errors.New("this piece is already being received")
 	errBadChunk   = errors.New("piece has the wrong number, size or hash")
 	errIncomplete = errors.New("some pieces are missing")
+	errWithdrawn  = errors.New("the destination changed, reload the page and send the file again")
 )
 
 // storedFile is a completed upload. The JSON is both the file on disk and the
@@ -46,6 +47,13 @@ type storedFile struct {
 type diskMeta struct {
 	storedFile
 	Destination string `json:"destination"`
+	Owner       string `json:"owner,omitempty"` // whose destination it was
+}
+
+// belongs keeps files from the next owner of a destination ID. Files without an
+// owner are from a shared password, or from before version 1.3.
+func (m *diskMeta) belongs(d destination) bool {
+	return m.Destination == d.ID && (m.Owner == "" || m.Owner == d.owner)
 }
 
 const (
@@ -62,15 +70,16 @@ const (
 )
 
 type upload struct {
-	id, owner, dest string
-	client          string
-	name, envelope  string
-	size            int64
-	f               *os.File
-	chunks          []uint8
-	missing, busy   int
-	last            time.Time
-	state           string
+	id, owner      string // the owner is a session
+	dest           destination
+	client         string
+	name, envelope string
+	size           int64
+	f              *os.File
+	chunks         []uint8
+	missing, busy  int
+	last           time.Time
+	state          string
 }
 
 // store keeps files under generated IDs only:
@@ -150,7 +159,7 @@ func openStore(cfg *config) (*store, error) {
 func (s *store) bin(id string) string { return filepath.Join(s.ready, id+".bin") }
 
 // begin reserves space for a new upload. It has either a name or an envelope.
-func (s *store) begin(client, owner, dest, name, envelope string, size int64) (*upload, error) {
+func (s *store) begin(client, owner string, dest destination, name, envelope string, size int64) (*upload, error) {
 	if size < 0 || size > s.cfg.MaxFileSize {
 		return nil, errTooLarge
 	}
@@ -279,7 +288,8 @@ func (s *store) writeChunk(owner, id string, n int, sum string, body io.Reader) 
 
 // finish starts the final steps in the background, because hashing a large file
 // can take longer than a proxy waits for an answer. Repeating it is harmless.
-func (s *store) finish(owner, id string) error {
+// valid tells whether the destination can still be used; it must not call the store.
+func (s *store) finish(owner, id string, valid func(destination) bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u, err := s.find(owner, id)
@@ -291,6 +301,9 @@ func (s *store) finish(owner, id string) error {
 	}
 	if u.missing > 0 {
 		return errIncomplete
+	}
+	if !valid(u.dest) {
+		return errWithdrawn // cleanup deletes it
 	}
 	u.state = stateFinishing
 	s.finalizers.Go(func() {
@@ -310,7 +323,7 @@ func (s *store) finish(owner, id string) error {
 		}
 		s.files[u.id] = meta
 		u.state = stateDone
-		slog.Info("file received", "id", u.id, "destination", u.dest, "size", u.size)
+		slog.Info("file received", "id", u.id, "destination", u.dest.ID, "size", u.size)
 	})
 	return nil
 }
@@ -328,7 +341,7 @@ func (s *store) finalize(u *upload) (*diskMeta, error) {
 	m := &diskMeta{storedFile{
 		ID: u.id, Name: u.name, Envelope: u.envelope, Size: u.size, SHA256: hex.EncodeToString(h.Sum(nil)),
 		UploadedAt: now, ExpiresAt: now.Add(s.cfg.Retention),
-	}, u.dest}
+	}, u.dest.ID, u.dest.owner}
 	b, err := json.Marshal(m)
 	if err != nil {
 		return nil, err
@@ -383,12 +396,12 @@ func (s *store) status(owner, id string) (string, error) {
 
 // --- Used by the fetch API ---
 
-func (s *store) list(dest string) []storedFile {
+func (s *store) list(dest destination) []storedFile {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := []storedFile{}
 	for _, m := range s.files {
-		if m.Destination == dest && s.now().Before(m.ExpiresAt) {
+		if m.belongs(dest) && s.now().Before(m.ExpiresAt) {
 			out = append(out, m.storedFile)
 		}
 	}
@@ -401,22 +414,22 @@ func (s *store) list(dest string) []storedFile {
 	return out
 }
 
-func (s *store) open(dest, id string) (*os.File, storedFile, error) {
+func (s *store) open(dest destination, id string) (*os.File, storedFile, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m := s.files[id]
-	if m == nil || m.Destination != dest || !s.now().Before(m.ExpiresAt) {
+	if m == nil || !m.belongs(dest) || !s.now().Before(m.ExpiresAt) {
 		return nil, storedFile{}, errNotFound
 	}
 	f, err := os.Open(s.bin(id))
 	return f, m.storedFile, err
 }
 
-func (s *store) remove(dest, id string) error {
+func (s *store) remove(dest destination, id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m := s.files[id]
-	if m == nil || m.Destination != dest {
+	if m == nil || !m.belongs(dest) {
 		return errNotFound
 	}
 	return s.removeLocked(id)

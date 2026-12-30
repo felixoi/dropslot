@@ -82,8 +82,9 @@ func randomID() string {
 const (
 	guessWindow     = 15 * time.Minute
 	guessesPerIP    = 5
+	guessesPerNet   = 10  // IPv6 only: one customer can have a whole /48, which is 65,536 clients
 	guessesPerUser  = 30  // from all addresses together
-	guessesOverall  = 600 // needs 120 addresses, so one visitor can't lock out the others
+	guessesOverall  = 600 // needs 120 IPv4 addresses or 60 IPv6 networks, so one visitor can't lock out the others
 	maxPasswordSize = 1024
 )
 
@@ -309,6 +310,16 @@ func (c *clientIP) of(r *http.Request) string {
 		return p.String()
 	}
 	return peer.String()
+}
+
+// network is the /48 around an IPv6 client. IPv4 clients have none.
+func network(client string) (string, bool) {
+	p, err := netip.ParsePrefix(client)
+	if err != nil {
+		return "", false
+	}
+	p, err = p.Addr().Prefix(48)
+	return p.String(), err == nil
 }
 
 func (c *clientIP) warnOnce(why string) {

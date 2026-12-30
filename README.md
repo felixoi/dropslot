@@ -103,7 +103,7 @@ DROPSLOT_MANAGE_TOKEN_SHA256=<sha256 of the token>
 | `DROPSLOT_USERS` | Who may turn it on, see below |
 | `DROPSLOT_OIDC_ISSUER`, `DROPSLOT_OIDC_CLIENT_ID`, `DROPSLOT_OIDC_CLIENT_SECRET` | Your provider. Scopes: `openid profile`, with PKCE (S256) and `client_secret_basic` |
 
-`DROPSLOT_TITLE`, `DROPSLOT_LISTEN`, `DROPSLOT_DATA_DIR` and the [proxy settings](#behind-a-proxy) work here too. The users are a JSON list, best in a file (`DROPSLOT_USERS_FILE`). `username` is the provider's `preferred_username` in lower case. IDs and tokens must be different for all destinations:
+`DROPSLOT_TITLE`, `DROPSLOT_LISTEN`, `DROPSLOT_DATA_DIR` and the [proxy settings](#behind-a-proxy) work here too. The users are a JSON list, best in a file (`DROPSLOT_USERS_FILE`). `username` must be exactly the provider's `preferred_username`, which can only have `a-z`, `0-9`, `.`, `_` and `-` here. IDs, tokens and key pairs must be different for all destinations:
 ```json
 [{
   "username": "anna",
@@ -112,12 +112,12 @@ DROPSLOT_MANAGE_TOKEN_SHA256=<sha256 of the token>
   ]
 }]
 ```
-Restart it after a change. Who is no longer listed loses access at once. Who only turned it off still gets the files that are waiting.
+Restart it after a change. Who is no longer listed loses access as soon as the public server has the new list, which the log confirms if it was delayed. Who only turned it off still gets the files that are waiting.
 
 ## Fetching
 On the machine that should get the files, run `dropslot fetch` regularly, for example every minute from a systemd timer:
 ```bash
-docker run --rm --env-file fetch.env --user "$(id -u):$(id -g)" -v /path/to/inbox:/out ghcr.io/felixoi/dropslot fetch
+docker run --rm --memory 512m --env-file fetch.env --user "$(id -u):$(id -g)" -v /path/to/inbox:/out ghcr.io/felixoi/dropslot fetch
 ```
 ```ini
 DROPSLOT_URL=https://drop.example.com
@@ -127,7 +127,7 @@ DROPSLOT_OUTPUT_DIR=/out
 ```
 It downloads every waiting file, checks and decrypts it, and deletes it on the server once it is safely in the folder. It never overwrites a file: a second `scan.pdf` becomes `scan (2).pdf`. Unfinished downloads are in the hidden folder `.dropslot` inside it. If something can't be verified, the file stays on the server and the command ends with an error. With a private key set, unencrypted files are refused. A file whose content was encrypted wrongly is reported once and then skipped until it expires. A file that doesn't fit the private key at all is reported on every run, because the key may be the problem. Watch for failed runs: files expire on the server.
 
-Names come from the uploader, so a file can also be a hidden one such as `.config`. Two optional settings protect the disk from a hacked server: `DROPSLOT_MAX_FILE_SIZE` (default `20GiB`) and `DROPSLOT_MIN_FREE_SPACE` (default `5GiB`, always left free).
+Names come from the uploader, so a file can also be a hidden one such as `.config`. Two optional settings protect the disk from a hacked server: `DROPSLOT_MAX_FILE_SIZE` (default `20GiB`) and `DROPSLOT_MIN_FREE_SPACE` (default `5GiB`, always left free). Nothing is fetched either while less than 5% of the disk's inodes are free.
 
 If the job dies between the last two steps, a file is delivered twice, never lost.
 
@@ -137,10 +137,12 @@ The page encrypts each file, including its name, for the destination's public ke
 It protects against anyone who reads what is stored on or passes through the server. Know its limits:
 - **The page itself comes from the server.** Someone who can change what the server or proxy delivers can make the page leak files. Every web page that encrypts has this limit.
 - Size, time and destination of an upload stay visible.
-- It doesn't prove who uploaded a file.
+- It doesn't prove who uploaded a file. A hacked server can also hold files back, or deliver old ones again.
 - **If you lose the private key, waiting files can't be read.** Keep a copy.
 
-To replace a key, fetch all waiting files first, then change both sides.
+Every destination needs its own key pair, or a hacked server could swap files between them.
+
+To replace a key, fetch all waiting files first, then change both sides. Pages that are still open with the old key are told to reload.
 
 ## Fetch API
 `dropslot fetch` uses this API. You only need it to write your own client.
@@ -175,10 +177,11 @@ Unfinished uploads are never listed. For encrypted files, `name` is empty, `enve
 
 ## Security
 - Passwords are stored as PBKDF2-HMAC-SHA256 (600,000 rounds), the tokens as SHA-256 of 256 random bits.
-- Wrong passwords: 5 per client (IPv6: per /64 network), 30 per username and 600 in total within 15 minutes. An attacker with 120 or more addresses can use up the total and block new logins for as long as they continue, or with 6 those of one username. Running sessions and the fetch API are not affected.
+- Wrong passwords: 5 per client (IPv6: per /64 network, and 10 per /48), 30 per username and 600 in total within 15 minutes. An attacker with 120 IPv4 addresses or 60 IPv6 /48 networks can use up the total and block new logins for as long as they continue, or with 6 or 3 those of one username. Running sessions and the fetch API are not affected.
 - One client can use at most half of the upload places, 8 of 32 connections for pieces, and 20 sessions, so it can't easily block the others. Anyone with the password can still fill the storage.
 - Files are stored under random names; the original name is only metadata. Downloads are always sent as attachments.
-- A new password, or turning access off, ends all of that person's sessions.
+- A new password, or turning access off, ends all of that person's sessions once the public server has been told. The page at home says so if that is delayed.
+- A file only goes to the person who owned the destination when it was sent, even if someone else gets the same ID later.
 - Space is reserved when an upload starts. Pieces are streamed to disk and checked against a SHA-256 made in the browser.
 - Sessions and unfinished uploads end when the server restarts. Completed files stay.
 

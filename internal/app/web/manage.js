@@ -26,7 +26,9 @@ function show(info, message = "") {
   $("server").textContent = server.replace("https://", "");
   $("name").textContent = info.username;
   $("places").textContent = new Intl.ListFormat("en").format(destinations);
-  const late = info.sent || !on && !message ? "" : "The drop page can't be reached right now. It gets this change as soon as it can, usually within a minute.";
+  const late = info.sent ? "" : on
+    ? "The drop page can't be reached right now. It gets this change as soon as it can, usually within a minute."
+    : "The drop page hasn't confirmed this yet. Until it does, an old password may still work there. It is told again every minute.";
   $("note").textContent = [message, late].filter(Boolean).join(" ");
   $("who").textContent = info.username;
   $("who").dataset.initial = info.username.slice(0, 1);

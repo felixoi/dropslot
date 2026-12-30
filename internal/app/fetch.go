@@ -46,6 +46,7 @@ type fetcher struct {
 	stall            time.Duration
 	maxSize, minFree int64
 	free             func() (int64, error)
+	inodes           func() (free, total uint64, err error) // total 0: no limit
 }
 
 // Fetch downloads everything that waits in one destination, then ends.
@@ -79,6 +80,11 @@ func newFetcher(getenv func(string) string) (*fetcher, error) {
 		},
 	}
 	f.free = func() (int64, error) { return freeSpace(f.dir) }
+	f.inodes = func() (free, total uint64, err error) {
+		var st syscall.Statfs_t
+		err = syscall.Statfs(f.dir, &st)
+		return st.Ffree, st.Files, err
+	}
 	for _, l := range []struct {
 		name, def string
 		to        *int64
@@ -151,10 +157,6 @@ func (f *fetcher) run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("list files: %w", err)
 	}
-	if len(files) > maxRunFiles {
-		slog.Warn("too many files, fetching only the oldest", "count", len(files))
-		files = files[:maxRunFiles]
-	}
 	for _, e := range old { // forget notes about files that are gone
 		id, ok := strings.CutSuffix(e.Name(), ".unreadable")
 		if ok && !slices.ContainsFunc(files, func(s storedFile) bool { return s.ID == id }) {
@@ -213,9 +215,34 @@ func (f *fetcher) list(ctx context.Context) ([]storedFile, error) {
 		return nil, err
 	}
 	defer res.Body.Close()
-	var out struct{ Files []storedFile }
-	err = json.NewDecoder(io.LimitReader(res.Body, 64<<20)).Decode(&out)
-	return out.Files, err
+	return readList(io.LimitReader(res.Body, 64<<20))
+}
+
+// readList reads {"files": [...]} one entry at a time and stops after
+// maxRunFiles, because millions of tiny entries would fill the memory.
+func readList(r io.Reader) ([]storedFile, error) {
+	dec := json.NewDecoder(r)
+	for _, want := range []json.Token{json.Delim('{'), "files", json.Delim('[')} {
+		if got, err := dec.Token(); err != nil {
+			return nil, err
+		} else if got != want {
+			return nil, errors.New("the server sent something else than a list of files")
+		}
+	}
+	files := []storedFile{}
+	for dec.More() {
+		if len(files) == maxRunFiles {
+			slog.Warn("too many files, fetching only the oldest", "count", maxRunFiles)
+			return files, nil
+		}
+		var file storedFile
+		if err := dec.Decode(&file); err != nil {
+			return nil, err
+		}
+		files = append(files, file)
+	}
+	_, err := dec.Token() // a list that was cut off has no end
+	return files, err
 }
 
 func (f *fetcher) one(ctx context.Context, file storedFile) error {
@@ -229,6 +256,12 @@ func (f *fetcher) one(ctx context.Context, file storedFile) error {
 		return err
 	} else if file.Size > free-f.minFree {
 		return errors.New("not enough free space (DROPSLOT_MIN_FREE_SPACE)")
+	}
+	// Many tiny files can fill a disk that still has space.
+	if free, total, err := f.inodes(); err != nil {
+		return err
+	} else if free < total/20 {
+		return errors.New("the disk is almost out of inodes (too many files)")
 	}
 	if f.key == nil && file.Envelope != "" {
 		return errors.New("file is encrypted, but DROPSLOT_PRIVATE_KEY is not set")

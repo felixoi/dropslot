@@ -24,6 +24,21 @@ func TestConfigErrors(t *testing.T) {
 	}
 }
 
+func TestKeysAreNotShared(t *testing.T) {
+	t.Parallel()
+	_, public := newTestKey(t)
+	_, err := loadConfig(func(k string) string {
+		return map[string]string{
+			"DROPSLOT_PASSWORD_HASH": testHash, "DROPSLOT_DESTINATIONS": "a=A,b=B",
+			"DROPSLOT_TOKEN_SHA256_A": hexSum([]byte("1")), "DROPSLOT_TOKEN_SHA256_B": hexSum([]byte("2")),
+			"DROPSLOT_PUBLIC_KEY_A": public, "DROPSLOT_PUBLIC_KEY_B": public,
+		}[k]
+	})
+	if err == nil || !strings.Contains(err.Error(), "its own key pair, also b") {
+		t.Error(err)
+	}
+}
+
 func TestHashPasswordCommand(t *testing.T) {
 	t.Parallel()
 	var out bytes.Buffer

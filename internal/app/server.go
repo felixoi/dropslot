@@ -35,6 +35,7 @@ type server struct {
 	sessions *sessions
 	users    *directory
 	guesses  *limiter // per address
+	nets     *limiter // per IPv6 network
 	guessed  *limiter // per user
 	client   *clientIP
 	hashing  chan struct{} // one password check at a time, they cost CPU on purpose
@@ -48,6 +49,7 @@ func newServer(cfg *config, st *store, users *directory) *server {
 		users:    users,
 		sessions: &sessions{byHash: map[[32]byte]*session{}, idle: cfg.SessionIdle, max: cfg.SessionMax, now: time.Now},
 		guesses:  &limiter{window: guessWindow, each: guessesPerIP, overall: guessesOverall, now: time.Now},
+		nets:     &limiter{window: guessWindow, each: guessesPerNet, overall: guessesOverall, now: time.Now},
 		guessed:  &limiter{window: guessWindow, each: guessesPerUser, overall: guessesOverall, now: time.Now},
 		client:   newClientIP(cfg.TrustedProxy, cfg.ClientIPHeader),
 		hashing:  make(chan struct{}, 1),
@@ -156,6 +158,7 @@ func failWith(w http.ResponseWriter, err error) {
 		errBusy:       http.StatusConflict,
 		errBadChunk:   http.StatusUnprocessableEntity,
 		errIncomplete: http.StatusConflict,
+		errWithdrawn:  http.StatusConflict,
 	} {
 		if errors.Is(err, e) {
 			fail(w, code, e.Error())
@@ -218,20 +221,35 @@ func (s *server) info(w http.ResponseWriter, r *http.Request) {
 // guess counts an attempt to log in as name, and answers the request if there
 // were too many. The caller must undo it if the password was right.
 func (s *server) guess(w http.ResponseWriter, client, name string) (undo func()) {
-	undoClient, wait := s.guesses.begin(client)
-	if undoClient != nil {
-		if s.cfg.ManageToken == nil {
-			return undoClient
-		}
+	type check struct {
+		limit *limiter
+		who   string
+	}
+	checks := []check{{s.guesses, client}}
+	if net, ok := network(client); ok {
+		checks = append(checks, check{s.nets, net})
+	}
+	if s.cfg.ManageToken != nil {
 		// Unknown names count too, or the limit would tell which ones exist.
-		var undoUser func()
-		if undoUser, wait = s.guessed.begin(hexSHA256(foldName(name))); undoUser != nil {
-			return func() { undoClient(); undoUser() }
+		checks = append(checks, check{s.guessed, hexSHA256(foldName(name))})
+	}
+	var undos []func()
+	undo = func() {
+		for _, f := range undos {
+			f()
 		}
 	}
-	w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
-	fail(w, http.StatusTooManyRequests, "too many wrong passwords, try again in a few minutes")
-	return nil
+	for _, c := range checks {
+		one, wait := c.limit.begin(c.who)
+		if one == nil {
+			undo() // a refused attempt must not use up the other limits
+			w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
+			fail(w, http.StatusTooManyRequests, "too many wrong passwords, try again in a few minutes")
+			return nil
+		}
+		undos = append(undos, one)
+	}
+	return undo
 }
 
 func (s *server) login(w http.ResponseWriter, r *http.Request) {
@@ -325,6 +343,7 @@ func (s *server) logout(w http.ResponseWriter, r *http.Request, _ *session) {
 func (s *server) begin(w http.ResponseWriter, r *http.Request, sess *session) {
 	var in struct {
 		Destination, Name, Envelope string
+		PublicKey                   string // that the page used
 		Size                        int64
 	}
 	if !readJSON(w, r, &in) {
@@ -336,12 +355,12 @@ func (s *server) begin(w http.ResponseWriter, r *http.Request, sess *session) {
 		fail(w, http.StatusBadRequest, "unknown destination")
 		return
 	}
-	if encrypted := own[i].PublicKey != ""; encrypted && (in.Name != "" || !validEnvelope(in.Envelope)) ||
+	if encrypted := own[i].PublicKey != ""; in.PublicKey != own[i].PublicKey || encrypted && (in.Name != "" || !validEnvelope(in.Envelope)) ||
 		!encrypted && in.Envelope != "" {
 		fail(w, http.StatusBadRequest, "the encryption settings changed, reload the page")
 		return
 	}
-	u, err := s.store.begin(s.client.of(r), sess.id, in.Destination, in.Name, in.Envelope, in.Size)
+	u, err := s.store.begin(s.client.of(r), sess.id, own[i], in.Name, in.Envelope, in.Size)
 	if err != nil {
 		failWith(w, err)
 		return
@@ -372,7 +391,13 @@ func (s *server) chunk(w http.ResponseWriter, r *http.Request, sess *session) {
 }
 
 func (s *server) finish(w http.ResponseWriter, r *http.Request, sess *session) {
-	if err := s.store.finish(sess.id, r.PathValue("id")); err != nil {
+	// The destination may have been withdrawn or got a new key since the start.
+	valid := func(d destination) bool {
+		return slices.ContainsFunc(s.users.destinationsOf(sess.user), func(now destination) bool {
+			return now.ID == d.ID && now.PublicKey == d.PublicKey
+		})
+	}
+	if err := s.store.finish(sess.id, r.PathValue("id"), valid); err != nil {
 		failWith(w, err)
 		return
 	}
@@ -390,17 +415,17 @@ func (s *server) status(w http.ResponseWriter, r *http.Request, sess *session) {
 
 // --- Fetch API ---
 
-func (s *server) withToken(next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
+func (s *server) withToken(next func(http.ResponseWriter, *http.Request, destination)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		sum := sha256.Sum256([]byte(token))
-		dest := ""
+		var dest destination
 		for _, d := range s.users.allDestinations() {
 			if subtle.ConstantTimeCompare(sum[:], d.tokenHash[:]) == 1 {
-				dest = d.ID
+				dest = d
 			}
 		}
-		if dest == "" {
+		if dest.ID == "" {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			fail(w, http.StatusUnauthorized, "missing or wrong token")
 			return
@@ -409,11 +434,11 @@ func (s *server) withToken(next func(http.ResponseWriter, *http.Request, string)
 	}
 }
 
-func (s *server) fetchList(w http.ResponseWriter, r *http.Request, dest string) {
+func (s *server) fetchList(w http.ResponseWriter, r *http.Request, dest destination) {
 	reply(w, http.StatusOK, map[string]any{"files": s.store.list(dest)})
 }
 
-func (s *server) fetchFile(w http.ResponseWriter, r *http.Request, dest string) {
+func (s *server) fetchFile(w http.ResponseWriter, r *http.Request, dest destination) {
 	f, meta, err := s.store.open(dest, r.PathValue("id"))
 	if err != nil {
 		failWith(w, err)
@@ -430,12 +455,12 @@ func (s *server) fetchFile(w http.ResponseWriter, r *http.Request, dest string) 
 	http.ServeContent(&movingWriter{w, rc}, r, "", time.Time{}, f)
 }
 
-func (s *server) fetchDelete(w http.ResponseWriter, r *http.Request, dest string) {
+func (s *server) fetchDelete(w http.ResponseWriter, r *http.Request, dest destination) {
 	if err := s.store.remove(dest, r.PathValue("id")); err != nil {
 		failWith(w, err)
 		return
 	}
-	slog.Info("file fetched and deleted", "id", r.PathValue("id"), "destination", dest)
+	slog.Info("file fetched and deleted", "id", r.PathValue("id"), "destination", dest.ID)
 	w.WriteHeader(http.StatusNoContent)
 }
 
