@@ -181,6 +181,7 @@ function makeItem(file, destination) {
     show(kind, bytes, message) {
       li.className = kind;
       bar.value = bytes;
+      sheet(kind === "uploading" || kind === "checking" ? bytes / Math.max(file.size, 1) : null);
       const percent = Math.floor(100 * bytes / Math.max(file.size, 1));
       left.textContent = {
         waiting: `Waiting, for ${label}`,
@@ -193,6 +194,12 @@ function makeItem(file, destination) {
   };
   item.show("waiting", 0);
   return item;
+}
+
+// The sheet of paper in the slot sinks with the progress of the current file.
+function sheet(part) {
+  const { style } = $("sheet");
+  part === null ? style.removeProperty("--in") : style.setProperty("--in", `${Math.round(100 * part)}%`);
 }
 
 function size(bytes) {
@@ -210,7 +217,7 @@ function summary() {
 
 function showLogin(message = "") {
   session = null;
-  $("drop").hidden = true;
+  $("drop").hidden = $("account").hidden = true;
   $("login").hidden = false;
   $("username-field").hidden = $("login-hint").hidden = !accounts;
   $("username").required = accounts;
@@ -237,7 +244,8 @@ function showDrop(info) {
   box.hidden = info.destinations.length < 2;
   showLimit();
   $("login").hidden = true;
-  $("drop").hidden = false;
+  $("drop").hidden = $("account").hidden = false;
+  $("who").textContent = accounts ? info.username : "";
 }
 
 $("login").addEventListener("submit", async (e) => {
@@ -287,12 +295,12 @@ $("picker").addEventListener("change", (e) => {
 // Files dropped next to the box must not replace the page.
 addEventListener("dragover", (e) => {
   e.preventDefault();
-  $("zone").classList.add("over");
+  $("drop").classList.add("over");
 });
-addEventListener("dragleave", (e) => { if (!e.relatedTarget) $("zone").classList.remove("over"); });
+addEventListener("dragleave", (e) => { if (!e.relatedTarget) $("drop").classList.remove("over"); });
 addEventListener("drop", (e) => {
   e.preventDefault();
-  $("zone").classList.remove("over");
+  $("drop").classList.remove("over");
   if (session) add([...e.dataTransfer.files]);
 });
 addEventListener("beforeunload", (e) => { if (running) e.preventDefault(); });

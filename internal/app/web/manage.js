@@ -15,22 +15,20 @@ async function api(method, path, body) {
 function show(info, message = "") {
   session = info;
   $("signed-out").hidden = Boolean(info);
-  $("signed-in").hidden = !info;
+  $("signed-in").hidden = $("account").hidden = !info;
   $("error").textContent = "";
   if (!info) return;
   const { on, destinations, server } = info;
-  const link = Object.assign(document.createElement("a"), { href: server, textContent: server.replace("https://", ""), rel: "noreferrer" });
-  const places = new Intl.ListFormat("en").format(destinations);
-  if (on) {
-    const since = new Date(info.since).toLocaleDateString("en-GB", { dateStyle: "long" });
-    $("state").replaceChildren("You can send files to your ", places, " from any computer: open ", link,
-      ` and log in as ${info.username}. Turned on since ${since}.`);
-  } else {
-    $("state").replaceChildren("Send files to your ", places, " from any computer, at ", link, ". It is off. To turn it on, choose a password for it.");
-  }
+  const since = new Date(info.since).toLocaleDateString("en-GB", { dateStyle: "long" });
+  $("state").textContent = on ? `On since ${since}` : "Off";
+  $("slot").classList.toggle("shut", !on);
+  $("server").href = server;
+  $("server").textContent = server.replace("https://", "");
+  $("name").textContent = info.username;
+  $("places").textContent = new Intl.ListFormat("en").format(destinations);
   const late = info.sent || !on && !message ? "" : "The drop page can't be reached right now. It gets this change as soon as it can, usually within a minute.";
   $("note").textContent = [message, late].filter(Boolean).join(" ");
-  $("who").textContent = `Signed in as ${info.username}`;
+  $("who").textContent = info.username;
   $("username").value = info.username;
   form(!on);
 }
@@ -41,6 +39,7 @@ function form(open) {
   $("set").hidden = !open;
   $("actions").hidden = open;
   $("cancel").hidden = !session.on;
+  $("set-title").textContent = session.on ? "Change your password" : "Turn it on";
   $("save").textContent = session.on ? "Save password" : "Turn on";
 }
 
@@ -64,7 +63,7 @@ $("set").addEventListener("submit", (e) => {
     $("repeat").select();
     return;
   }
-  const message = session.on ? "Your new password is saved. You are logged out everywhere on the drop page." : "It is on.";
+  const message = session.on ? "Your new password is saved. You are logged out everywhere on the drop page." : "It is on. Log in at the address above with this username and password.";
   run($("save"), async () => show(await api("POST", "/api/on", { password: $("new").value }), message));
 });
 $("change").addEventListener("click", () => {
