@@ -7,9 +7,10 @@ It is made for getting files from a computer you don't control (work, a friend's
 - Large files are sent in small pieces, so request limits such as Cloudflare's 100 MB don't matter. Failed pieces are retried.
 - The password can only upload. It can't list, download, overwrite or delete.
 - Several destinations, each with its own token.
-- One small Go program without dependencies; the image contains nothing else.
+- Optional end-to-end encryption: files are encrypted in the browser, and only the fetching machine can read them.
+- One small Go program without dependencies; the image contains only the program and the list of trusted HTTPS certificate authorities.
 
-Files are **not end-to-end encrypted**: the server, and a proxy such as Cloudflare that ends HTTPS, can read them until they are fetched.
+**Without** a key for a destination, the server and a proxy that ends HTTPS (such as Cloudflare) can read its files until they are fetched. See [End-to-end encryption](#end-to-end-encryption).
 
 ## Set up
 Create the secrets:
@@ -26,6 +27,13 @@ DROPSLOT_DESTINATIONS=documents=Documents,cloud=My cloud
 DROPSLOT_TOKEN_SHA256_DOCUMENTS=<sha256 of the first token>
 DROPSLOT_TOKEN_SHA256_CLOUD=<sha256 of the second token>
 ```
+To encrypt a destination's files, create a key pair, add the **public** key to `.env`, and keep the private key for the fetching machine only:
+```bash
+docker run --rm ghcr.io/felixoi/dropslot new-key
+```
+```ini
+DROPSLOT_PUBLIC_KEY_DOCUMENTS=<public key>
+```
 Then start [`examples/compose.yml`](examples/compose.yml) behind an HTTPS reverse proxy. HTTPS is required: the login cookie is only sent over HTTPS (or to `localhost`).
 
 Use a long random password. Anyone who has it can fill the drop box up to its limits.
@@ -38,6 +46,7 @@ Every setting can also be read from a file by adding `_FILE` to its name.
 | `DROPSLOT_PASSWORD_HASH` | required | From `hash-password` |
 | `DROPSLOT_DESTINATIONS` | `inbox=Inbox` | `id=Label`, separated by commas. IDs: `a-z`, `0-9`, `-` |
 | `DROPSLOT_TOKEN_SHA256_<ID>` | required | SHA-256 of the destination's token. ID in capitals, `-` becomes `_` |
+| `DROPSLOT_PUBLIC_KEY_<ID>` | – | Turns on encryption for this destination. From `new-key` |
 | `DROPSLOT_TITLE` | `Drop files` | Heading of the page |
 | `DROPSLOT_MAX_FILE_SIZE` | `5GiB` | Per file |
 | `DROPSLOT_MAX_TOTAL_SIZE` | `10GiB` | All files, including unfinished ones |
@@ -58,7 +67,35 @@ Every setting can also be read from a file by adding `_FILE` to its name.
 | Cloudflare Tunnel | `CF-Connecting-IP` |
 | Caddy, Traefik, nginx (with `$proxy_add_x_forwarded_for`) | `X-Forwarded-For` |
 
+## Fetching
+On the machine that should get the files, run `dropslot fetch` regularly, for example every minute from a systemd timer:
+```bash
+docker run --rm --env-file fetch.env --user "$(id -u):$(id -g)" -v /path/to/inbox:/out ghcr.io/felixoi/dropslot fetch
+```
+```ini
+DROPSLOT_URL=https://drop.example.com
+DROPSLOT_TOKEN=<token of one destination>
+DROPSLOT_PRIVATE_KEY=<private key, if the destination has one>
+DROPSLOT_OUTPUT_DIR=/out
+```
+It downloads every waiting file, checks and decrypts it, and deletes it on the server once it is safely in the folder. It never overwrites a file: a second `scan.pdf` becomes `scan (2).pdf`. Unfinished downloads are hidden files named `.dropslot-….part`. If something can't be verified, the file stays on the server and the command ends with an error. With a private key set, unencrypted files are refused.
+
+If the job dies between the last two steps, a file is delivered twice, never lost.
+
+## End-to-end encryption
+The page encrypts each file, including its name, for the destination's public key with HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180.html): X25519, HKDF-SHA256, AES-256-GCM). The server and everything in front of it only handle encrypted data. Uploading needs a current browser.
+
+It protects against anyone who reads what is stored on or passes through the server. Know its limits:
+- **The page itself comes from the server.** Someone who can change what the server or proxy delivers can make the page leak files. Every web page that encrypts has this limit.
+- Size, time and destination of an upload stay visible.
+- It doesn't prove who uploaded a file.
+- **If you lose the private key, waiting files can't be read.** Keep a copy.
+
+To replace a key, fetch all waiting files first, then change both sides.
+
 ## Fetch API
+`dropslot fetch` uses this API. You only need it to write your own client.
+
 Every request needs the destination's token: `Authorization: Bearer <token>`. A token only sees its own destination; anything else is `404`.
 
 | Request | Answer |
@@ -77,7 +114,7 @@ Every request needs the destination's token: `Authorization: Bearer <token>`. A 
   "expires_at": "2026-01-08T12:00:00Z"
 }]}
 ```
-Unfinished uploads are never listed.
+Unfinished uploads are never listed. For encrypted files, `name` is empty, `envelope` holds the encrypted name and size, and `size` and `sha256` describe the encrypted content. The format is described in [`seal.go`](internal/app/seal.go). Without encryption, `envelope` is left out.
 
 **A fetching job should**, for each file:
 1. Download to a temporary file named after the `id`.
@@ -97,12 +134,14 @@ Unfinished uploads are never listed.
 ## Development
 | Folder | Content |
 |---|---|
-| `cmd/dropslot` | The command: `serve`, `health`, `hash-password`, `new-token` |
-| `internal/app` | The service: configuration, login, storage, HTTP, and its tests |
+| `cmd/dropslot` | The command: `serve`, `fetch`, `health`, `hash-password`, `new-token`, `new-key` |
+| `internal/app` | The service: configuration, login, storage, HTTP, encryption, fetching, and the tests |
 | `internal/app/web` | The web page |
 | `examples` | Compose file |
 
 ```bash
 go test -race ./...
 ```
+One test runs the page's encryption code in Node.js and is skipped if that isn't installed.
+
 Pushing a tag such as `v1.2.3` publishes the image.

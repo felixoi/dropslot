@@ -14,6 +14,7 @@ import (
 type destination struct {
 	ID        string `json:"id"`
 	Label     string `json:"label"`
+	PublicKey string `json:"publicKey,omitempty"` // set: the browser must encrypt
 	tokenHash [32]byte
 }
 
@@ -39,22 +40,27 @@ type config struct {
 
 var destID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 
-// loadConfig reads DROPSLOT_* variables. DROPSLOT_X_FILE reads the value of
-// DROPSLOT_X from a file instead (container secrets).
+// setting reads DROPSLOT_<name>, or the file named by DROPSLOT_<name>_FILE
+// (container secrets).
+func setting(getenv func(string) string, name string) (string, error) {
+	if path := getenv("DROPSLOT_" + name + "_FILE"); path != "" {
+		b, err := os.ReadFile(path)
+		return strings.TrimSpace(string(b)), err
+	}
+	return strings.TrimSpace(getenv("DROPSLOT_" + name)), nil
+}
+
 func loadConfig(getenv func(string) string) (*config, error) {
 	var errs []error
 	str := func(name, def string) string {
-		if path := getenv("DROPSLOT_" + name + "_FILE"); path != "" {
-			b, err := os.ReadFile(path)
-			if err != nil {
-				errs = append(errs, err)
-			}
-			return strings.TrimSpace(string(b))
+		v, err := setting(getenv, name)
+		if err != nil {
+			errs = append(errs, err)
 		}
-		if v := strings.TrimSpace(getenv("DROPSLOT_" + name)); v != "" {
-			return v
+		if v == "" {
+			return def
 		}
-		return def
+		return v
 	}
 	size := func(name, def string) int64 {
 		n, err := parseSize(str(name, def))
@@ -119,7 +125,13 @@ func loadConfig(getenv func(string) string) (*config, error) {
 		}
 		seenID[id] = true
 		d := destination{ID: id, Label: label}
-		name := "TOKEN_SHA256_" + strings.ToUpper(strings.ReplaceAll(id, "-", "_"))
+		suffix := strings.ToUpper(strings.ReplaceAll(id, "-", "_"))
+		if d.PublicKey = str("PUBLIC_KEY_"+suffix, ""); d.PublicKey != "" {
+			if err := parsePublicKey(d.PublicKey); err != nil {
+				errs = append(errs, fmt.Errorf("DROPSLOT_PUBLIC_KEY_%s: %w", suffix, err))
+			}
+		}
+		name := "TOKEN_SHA256_" + suffix
 		raw, err := hex.DecodeString(str(name, ""))
 		if err != nil || len(raw) != 32 {
 			errs = append(errs, fmt.Errorf("DROPSLOT_%s: want 64 hex digits (create a token with `dropslot new-token`)", name))

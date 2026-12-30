@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -51,6 +52,7 @@ func (s *server) handler() http.Handler {
 	for path, file := range map[string][2]string{
 		"/{$}":       {"index.html", "text/html; charset=utf-8"},
 		"/app.js":    {"app.js", "text/javascript; charset=utf-8"},
+		"/hpke.js":   {"hpke.js", "text/javascript; charset=utf-8"},
 		"/style.css": {"style.css", "text/css; charset=utf-8"},
 		"/icon.svg":  {"icon.svg", "image/svg+xml"},
 	} {
@@ -225,21 +227,23 @@ func (s *server) logout(w http.ResponseWriter, r *http.Request, _ *session) {
 
 func (s *server) begin(w http.ResponseWriter, r *http.Request, sess *session) {
 	var in struct {
-		Destination, Name string
-		Size              int64
+		Destination, Name, Envelope string
+		Size                        int64
 	}
 	if !readJSON(w, r, &in) {
 		return
 	}
-	known := false
-	for _, d := range s.cfg.Destinations {
-		known = known || d.ID == in.Destination
-	}
-	if !known {
+	i := slices.IndexFunc(s.cfg.Destinations, func(d destination) bool { return d.ID == in.Destination })
+	if i < 0 {
 		fail(w, http.StatusBadRequest, "unknown destination")
 		return
 	}
-	u, err := s.store.begin(sess.id, in.Destination, in.Name, in.Size)
+	if encrypted := s.cfg.Destinations[i].PublicKey != ""; encrypted && (in.Name != "" || !validEnvelope(in.Envelope)) ||
+		!encrypted && in.Envelope != "" {
+		fail(w, http.StatusBadRequest, "the encryption settings changed, reload the page")
+		return
+	}
+	u, err := s.store.begin(sess.id, in.Destination, in.Name, in.Envelope, in.Size)
 	if err != nil {
 		failWith(w, err)
 		return

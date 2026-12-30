@@ -8,6 +8,8 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags=
  && mkdir /out/data
 
 FROM scratch
+# For `dropslot fetch` over HTTPS.
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 COPY --from=build /out/dropslot /dropslot
 COPY --from=build --chown=65532:65532 --chmod=700 /out/data /data
 USER 65532:65532

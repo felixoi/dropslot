@@ -35,7 +35,8 @@ var (
 // entry in the fetch API.
 type storedFile struct {
 	ID         string    `json:"id"`
-	Name       string    `json:"name"`
+	Name       string    `json:"name"`               // empty if encrypted
+	Envelope   string    `json:"envelope,omitempty"` // encrypted name and size, see seal.go
 	Size       int64     `json:"size"`
 	SHA256     string    `json:"sha256"`
 	UploadedAt time.Time `json:"uploaded_at"`
@@ -61,13 +62,14 @@ const (
 )
 
 type upload struct {
-	id, owner, dest, name string
-	size                  int64
-	f                     *os.File
-	chunks                []uint8
-	missing, busy         int
-	last                  time.Time
-	state                 string
+	id, owner, dest string
+	name, envelope  string
+	size            int64
+	f               *os.File
+	chunks          []uint8
+	missing, busy   int
+	last            time.Time
+	state           string
 }
 
 // store keeps files under generated IDs only:
@@ -148,8 +150,8 @@ func openStore(cfg *config) (*store, error) {
 
 func (s *store) bin(id string) string { return filepath.Join(s.ready, id+".bin") }
 
-// begin reserves space for a new upload.
-func (s *store) begin(owner, dest, name string, size int64) (*upload, error) {
+// begin reserves space for a new upload. It has either a name or an envelope.
+func (s *store) begin(owner, dest, name, envelope string, size int64) (*upload, error) {
 	if size < 0 || size > s.cfg.MaxFileSize {
 		return nil, errTooLarge
 	}
@@ -177,8 +179,11 @@ func (s *store) begin(owner, dest, name string, size int64) (*upload, error) {
 	}
 
 	u := &upload{
-		id: randomID(), owner: owner, dest: dest, name: cleanName(name), size: size,
+		id: randomID(), owner: owner, dest: dest, envelope: envelope, size: size,
 		last: s.now(), state: stateUploading,
+	}
+	if envelope == "" {
+		u.name = cleanName(name)
 	}
 	u.missing = int((size + s.cfg.ChunkSize - 1) / s.cfg.ChunkSize)
 	u.chunks = make([]uint8, u.missing)
@@ -316,7 +321,7 @@ func (s *store) finalize(u *upload) (*diskMeta, error) {
 	}
 	now := s.now().UTC().Truncate(time.Second)
 	m := &diskMeta{storedFile{
-		ID: u.id, Name: u.name, Size: u.size, SHA256: hex.EncodeToString(h.Sum(nil)),
+		ID: u.id, Name: u.name, Envelope: u.envelope, Size: u.size, SHA256: hex.EncodeToString(h.Sum(nil)),
 		UploadedAt: now, ExpiresAt: now.Add(s.cfg.Retention),
 	}, u.dest}
 	b, err := json.Marshal(m)

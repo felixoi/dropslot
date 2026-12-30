@@ -5,7 +5,7 @@ const PARALLEL = 3; // pieces of one file at the same time
 const TRIES = 8; // per piece, with growing pauses: about two minutes in total
 const STALL = 60_000;
 
-let session = null; // { csrf, destinations, chunkSize, maxFileSize }
+let session = null; // { csrf, destinations: [{ id, label, publicKey? }], chunkSize, maxFileSize }
 const queue = [];
 let running = false;
 
@@ -74,24 +74,35 @@ async function sha256(buffer) {
 
 async function send(item) {
   const { file } = item;
-  if (file.size > session.maxFileSize) throw new Error(`larger than ${size(session.maxFileSize)}`);
+  // Each piece grows by the encryption overhead to exactly chunkSize.
+  const key = item.destination.publicKey;
+  const step = key ? session.chunkSize - SEAL_OVERHEAD : session.chunkSize;
+  const count = Math.ceil(file.size / step);
+  const total = file.size + (key ? count * SEAL_OVERHEAD : 0);
+  if (total > session.maxFileSize) throw new Error(`larger than ${size(session.maxFileSize)}`);
   // Fails here for folders and unreadable files, before anything is reserved.
   await file.slice(0, 1).arrayBuffer().catch(() => { throw new Error("can't be read (folders don't work)"); });
-  const { id } = await retry(() => api("POST", "/api/uploads", { destination: item.destination, name: file.name, size: file.size }));
+  const sealer = key && await newSealer(key).catch(() => { throw new Error("this browser is too old to encrypt files"); });
+  const label = sealer
+    ? { envelope: await sealer.envelope({ name: shorten(file.name), size: file.size, piece: step }) }
+    : { name: file.name };
+  const { id } = await retry(() => api("POST", "/api/uploads", { destination: item.destination.id, size: total, ...label }));
 
-  const count = Math.ceil(file.size / session.chunkSize);
   const sent = new Array(count).fill(0);
   let next = 0;
   let stop = false;
   const worker = async () => {
     while (next < count && !stop) {
       const n = next++;
-      const start = n * session.chunkSize;
-      const data = await file.slice(start, start + session.chunkSize).arrayBuffer()
+      const start = n * step;
+      const plain = await file.slice(start, start + step).arrayBuffer()
         .catch(() => { throw new Error("the file changed or can't be read any more"); });
+      if (plain.byteLength !== Math.min(step, file.size - start)) throw new Error("the file changed");
+      // Encrypted once and kept for retries, never encrypted again.
+      const data = sealer ? await sealer.piece(n, plain) : plain;
       const sum = await sha256(data);
       const progress = (bytes) => {
-        sent[n] = Math.min(bytes, data.byteLength);
+        sent[n] = Math.min(bytes, plain.byteLength);
         item.show("uploading", sent.reduce((a, b) => a + b, 0));
       };
       await retry(() => putChunk(`/api/uploads/${id}/chunks/${n}`, data, sum, progress));
@@ -107,6 +118,12 @@ async function send(item) {
     ({ state } = await retry(() => api("GET", `/api/uploads/${id}`)));
   }
   if (state !== "done") throw new Error("the server couldn't store the file");
+}
+
+// Very long names would not fit the envelope; the end matters for the type.
+function shorten(name) {
+  const chars = [...name];
+  return chars.length > 300 ? [...chars.slice(0, 250), ...chars.slice(-50)].join("") : name;
 }
 
 async function run() {
@@ -134,13 +151,19 @@ async function run() {
 }
 
 function add(files) {
-  const choice = document.querySelector("#destinations input:checked");
-  if (!choice) return;
-  for (const file of files) queue.push(makeItem(file, choice.value, choice.dataset.label));
+  const destination = chosen();
+  if (!destination) return;
+  for (const file of files) queue.push(makeItem(file, destination));
   run();
 }
 
-function makeItem(file, destination, label) {
+function chosen() {
+  const input = document.querySelector("#destinations input:checked");
+  return session?.destinations.find((d) => d.id === input?.value);
+}
+
+function makeItem(file, destination) {
+  const { label } = destination;
   const li = document.createElement("li");
   const name = Object.assign(document.createElement("div"), { className: "name", textContent: file.name });
   const bar = Object.assign(document.createElement("progress"), { max: Math.max(file.size, 1), value: 0 });
@@ -192,6 +215,11 @@ function showLogin(message = "") {
   $("password").focus();
 }
 
+function showLimit() {
+  const encrypted = chosen()?.publicKey ? ". Encrypted before it leaves this device" : "";
+  $("limit").textContent = `Up to ${size(session.maxFileSize)} per file${encrypted}`;
+}
+
 function showDrop(info) {
   session = info;
   const box = $("destinations");
@@ -199,12 +227,11 @@ function showDrop(info) {
   info.destinations.forEach((d, i) => {
     const label = document.createElement("label");
     const input = Object.assign(document.createElement("input"), { type: "radio", name: "destination", value: d.id, checked: i === 0 });
-    input.dataset.label = d.label;
     label.append(input, d.label);
     box.append(label);
   });
   box.hidden = info.destinations.length < 2;
-  $("limit").textContent = `Up to ${size(info.maxFileSize)} per file`;
+  showLimit();
   $("login").hidden = true;
   $("drop").hidden = false;
 }
@@ -229,6 +256,7 @@ $("logout").addEventListener("click", async () => {
   $("files").replaceChildren();
   showLogin();
 });
+$("destinations").addEventListener("change", showLimit);
 $("picker").addEventListener("change", (e) => {
   add([...e.target.files]);
   e.target.value = "";

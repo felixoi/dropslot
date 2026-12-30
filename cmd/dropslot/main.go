@@ -21,12 +21,16 @@ func main() {
 		err = app.Serve()
 	case "health":
 		err = app.Health()
+	case "fetch":
+		err = app.Fetch()
 	case "hash-password":
 		err = app.HashPassword(os.Stdin, os.Stdout)
 	case "new-token":
 		err = app.NewToken(os.Stdout)
+	case "new-key":
+		err = app.NewKey(os.Stdout)
 	default:
-		err = errors.New("usage: dropslot [serve | health | hash-password | new-token]")
+		err = errors.New("usage: dropslot [serve | health | fetch | hash-password | new-token | new-key]")
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
