@@ -57,7 +57,7 @@ func TestParallelGuessesCountOnce(t *testing.T) {
 func TestOverallGuessLimit(t *testing.T) {
 	t.Parallel()
 	now := time.Now()
-	l := &guessLimiter{now: func() time.Time { return now }}
+	l := &limiter{window: guessWindow, each: guessesPerIP, overall: guessesOverall, now: func() time.Time { return now }}
 	for i := range guessesOverall {
 		if undo, _ := l.begin(fmt.Sprint("client", i)); undo == nil {
 			t.Fatalf("blocked at %d", i)

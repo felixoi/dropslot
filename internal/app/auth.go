@@ -82,47 +82,51 @@ func randomID() string {
 const (
 	guessWindow     = 15 * time.Minute
 	guessesPerIP    = 5
+	guessesPerUser  = 30  // from all addresses together
 	guessesOverall  = 600 // needs 120 addresses, so one visitor can't lock out the others
 	maxPasswordSize = 1024
 )
 
-// guessLimiter counts wrong passwords in a sliding window. An attempt is
-// counted before the password is checked, so parallel requests can't get extra
-// guesses, and taken back when the password was right. The overall limit also
-// bounds the size of the list.
-type guessLimiter struct {
+// limiter counts attempts, such as wrong passwords, in a sliding window. An
+// attempt is counted before the password is checked, so parallel requests can't
+// get extra guesses, and taken back when the password was right. The overall
+// limit also bounds the size of the list.
+type limiter struct {
+	window        time.Duration
+	each, overall int
+	now           func() time.Time
+
 	mu       sync.Mutex
-	attempts []guess
-	now      func() time.Time
+	attempts []attempt
 }
 
-type guess struct {
-	client string
-	at     time.Time
+type attempt struct {
+	who string // an address or a user
+	at  time.Time
 }
 
-func (l *guessLimiter) begin(client string) (undo func(), wait time.Duration) {
+func (l *limiter) begin(who string) (undo func(), wait time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
 	keep := l.attempts[:0]
-	var own []guess
+	var own []attempt
 	for _, a := range l.attempts {
-		if now.Sub(a.at) < guessWindow {
+		if now.Sub(a.at) < l.window {
 			keep = append(keep, a)
-			if a.client == client {
+			if a.who == who {
 				own = append(own, a)
 			}
 		}
 	}
 	l.attempts = keep
-	if len(own) >= guessesPerIP {
-		return nil, guessWindow - now.Sub(own[0].at)
+	if len(own) >= l.each {
+		return nil, l.window - now.Sub(own[0].at)
 	}
-	if len(keep) >= guessesOverall {
-		return nil, guessWindow - now.Sub(keep[0].at)
+	if len(keep) >= l.overall {
+		return nil, l.window - now.Sub(keep[0].at)
 	}
-	mine := guess{client, now}
+	mine := attempt{who, now}
 	l.attempts = append(l.attempts, mine)
 	return func() {
 		l.mu.Lock()
@@ -147,6 +151,7 @@ const (
 type session struct {
 	id, csrf      string
 	client        string
+	user          string // empty with one shared password
 	created, used time.Time
 }
 
@@ -159,7 +164,7 @@ type sessions struct {
 
 // create starts a session. A client that opens too many ends its own oldest
 // one, not somebody else's.
-func (s *sessions) create(client string) (cookie string, sess *session) {
+func (s *sessions) create(client, user string) (cookie string, sess *session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
@@ -186,7 +191,7 @@ func (s *sessions) create(client string) (cookie string, sess *session) {
 		delete(s.byHash, oldest)
 	}
 	cookie = randomToken()
-	sess = &session{id: randomID(), csrf: randomToken(), client: client, created: now, used: now}
+	sess = &session{id: randomID(), csrf: randomToken(), client: client, user: user, created: now, used: now}
 	s.byHash[sha256.Sum256([]byte(cookie))] = sess
 	return cookie, sess
 }
@@ -235,6 +240,17 @@ func (s *sessions) drop(r *http.Request) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		delete(s.byHash, sha256.Sum256([]byte(c.Value)))
+	}
+}
+
+// dropUser ends all sessions of a user.
+func (s *sessions) dropUser(user string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for h, x := range s.byHash {
+		if x.user == user {
+			delete(s.byHash, h)
+		}
 	}
 }
 

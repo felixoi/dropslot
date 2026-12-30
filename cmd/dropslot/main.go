@@ -1,5 +1,6 @@
 // Dropslot is a small upload-only drop box: people with the password can put
-// files in, and only a separate token per destination can take them out.
+// files in, and only a separate token per destination can take them out. Its
+// second part, for the home network, lets people manage their own access.
 package main
 
 import (
@@ -19,6 +20,8 @@ func main() {
 	switch cmd {
 	case "serve":
 		err = app.Serve()
+	case "manage":
+		err = app.Manage()
 	case "health":
 		err = app.Health()
 	case "fetch":
@@ -30,7 +33,7 @@ func main() {
 	case "new-key":
 		err = app.NewKey(os.Stdout)
 	default:
-		err = errors.New("usage: dropslot [serve | health | fetch | hash-password | new-token | new-key]")
+		err = errors.New("usage: dropslot [serve | manage | health | fetch | hash-password | new-token | new-key]")
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

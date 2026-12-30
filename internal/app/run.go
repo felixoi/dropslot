@@ -53,16 +53,11 @@ func Serve() error {
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{
-		Addr:              cfg.Listen,
-		Handler:           newServer(cfg, st).handler(),
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       2 * time.Minute,
-		MaxHeaderBytes:    32 << 10,
+	users, err := openDirectory(cfg)
+	if err != nil {
+		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	go func() {
+	return listen(cfg.Listen, newServer(cfg, st, users).handler(), func(ctx context.Context) {
 		for {
 			st.cleanup()
 			select {
@@ -71,10 +66,25 @@ func Serve() error {
 				return
 			}
 		}
-	}()
+	})
+}
+
+// listen serves until the program is told to stop. The background work gets
+// the same signal.
+func listen(addr string, handler http.Handler, background func(context.Context)) error {
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    32 << 10,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	go background(ctx)
 	failed := make(chan error, 1)
 	go func() { failed <- srv.ListenAndServe() }()
-	slog.Info("listening", "addr", cfg.Listen)
+	slog.Info("listening", "addr", addr)
 	select {
 	case err := <-failed:
 		return err

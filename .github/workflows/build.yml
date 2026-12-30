@@ -57,6 +57,21 @@ jobs:
           done
           docker logs smoke
           exit 1
+      - name: Run the part for home in the same way
+        run: |
+          token=$(printf t | sha256sum | cut -d' ' -f1)
+          docker run -d --name smoke-manage --read-only --cap-drop ALL --security-opt no-new-privileges \
+            --memory 128m --pids-limit 64 -v managedata:/data \
+            -e DROPSLOT_URL=https://home.example.com -e DROPSLOT_SERVER=https://drop.example.com -e DROPSLOT_MANAGE_TOKEN=t \
+            -e DROPSLOT_USERS='[{"username":"a","destinations":[{"id":"a","label":"A","token_sha256":"'"$token"'"}]}]' \
+            -e DROPSLOT_OIDC_ISSUER=https://login.example.com -e DROPSLOT_OIDC_CLIENT_ID=drop -e DROPSLOT_OIDC_CLIENT_SECRET=s \
+            dropslot:test manage
+          for _ in $(seq 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' smoke-manage)" = healthy ] && exit 0
+            sleep 1
+          done
+          docker logs smoke-manage
+          exit 1
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: github.event_name != 'pull_request'

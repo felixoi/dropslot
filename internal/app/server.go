@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
@@ -10,6 +11,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -31,18 +33,22 @@ type server struct {
 	cfg      *config
 	store    *store
 	sessions *sessions
-	guesses  *guessLimiter
+	users    *directory
+	guesses  *limiter // per address
+	guessed  *limiter // per user
 	client   *clientIP
 	hashing  chan struct{} // one password check at a time, they cost CPU on purpose
 	chunks   *slots
 }
 
-func newServer(cfg *config, st *store) *server {
+func newServer(cfg *config, st *store, users *directory) *server {
 	s := &server{
 		cfg:      cfg,
 		store:    st,
+		users:    users,
 		sessions: &sessions{byHash: map[[32]byte]*session{}, idle: cfg.SessionIdle, max: cfg.SessionMax, now: time.Now},
-		guesses:  &guessLimiter{now: time.Now},
+		guesses:  &limiter{window: guessWindow, each: guessesPerIP, overall: guessesOverall, now: time.Now},
+		guessed:  &limiter{window: guessWindow, each: guessesPerUser, overall: guessesOverall, now: time.Now},
 		client:   newClientIP(cfg.TrustedProxy, cfg.ClientIPHeader),
 		hashing:  make(chan struct{}, 1),
 		chunks:   &slots{used: map[string]int{}},
@@ -53,23 +59,7 @@ func newServer(cfg *config, st *store) *server {
 
 func (s *server) handler() http.Handler {
 	mux := http.NewServeMux()
-	for path, file := range map[string][2]string{
-		"/{$}":       {"index.html", "text/html; charset=utf-8"},
-		"/app.js":    {"app.js", "text/javascript; charset=utf-8"},
-		"/hpke.js":   {"hpke.js", "text/javascript; charset=utf-8"},
-		"/style.css": {"style.css", "text/css; charset=utf-8"},
-		"/icon.svg":  {"icon.svg", "image/svg+xml"},
-	} {
-		body, err := web.ReadFile("web/" + file[0])
-		if err != nil {
-			panic(err)
-		}
-		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", file[1])
-			w.Write(body)
-		})
-	}
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok\n") })
+	serveFiles(mux, map[string]string{"/{$}": "index.html", "/app.js": "app.js", "/hpke.js": "hpke.js"})
 
 	// Web page. The password opens only these; none of them returns stored data.
 	mux.HandleFunc("GET /api/info", s.info)
@@ -85,12 +75,37 @@ func (s *server) handler() http.Handler {
 	mux.HandleFunc("GET /fetch/v1/files/{id}", s.withToken(s.fetchFile))
 	mux.HandleFunc("DELETE /fetch/v1/files/{id}", s.withToken(s.fetchDelete))
 
+	// `dropslot manage` sends the users here. Needs its own token.
+	if s.cfg.ManageToken != nil {
+		mux.HandleFunc("PUT /manage/v1/users", s.replaceUsers)
+	}
+
 	// Rejects state-changing requests that a browser sends from another site.
 	crossOrigin := http.NewCrossOriginProtection()
-	return s.common(crossOrigin.Handler(mux))
+	return common(crossOrigin.Handler(mux))
 }
 
-func (s *server) common(next http.Handler) http.Handler {
+// serveFiles adds the files of a page, those that both pages use, and the health check.
+func serveFiles(mux *http.ServeMux, files map[string]string) {
+	files["/style.css"], files["/icon.svg"] = "style.css", "icon.svg"
+	for path, name := range files {
+		body, err := web.ReadFile("web/" + name)
+		if err != nil {
+			panic(err)
+		}
+		kind := map[string]string{
+			".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+			".css": "text/css; charset=utf-8", ".svg": "image/svg+xml",
+		}[filepath.Ext(name)]
+		mux.HandleFunc("GET "+path, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", kind)
+			w.Write(body)
+		})
+	}
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok\n") })
+}
+
+func common(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "+
@@ -162,10 +177,15 @@ func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 // --- Web page ---
 
 func (s *server) withSession(next func(http.ResponseWriter, *http.Request, *session)) http.HandlerFunc {
+	return s.sessions.guard(next)
+}
+
+// guard lets only requests with a session through, and changes only with its CSRF token.
+func (s *sessions) guard(next func(http.ResponseWriter, *http.Request, *session)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		sess := s.sessions.get(r)
+		sess := s.get(r)
 		if sess == nil {
-			fail(w, http.StatusUnauthorized, "please enter the password again")
+			fail(w, http.StatusUnauthorized, "please log in again")
 			return
 		}
 		if r.Method != http.MethodGet &&
@@ -180,30 +200,48 @@ func (s *server) withSession(next func(http.ResponseWriter, *http.Request, *sess
 func (s *server) sessionInfo(sess *session) map[string]any {
 	return map[string]any{
 		"csrf":         sess.csrf,
-		"destinations": s.cfg.Destinations,
+		"username":     sess.user,
+		"destinations": s.users.destinationsOf(sess.user),
 		"chunkSize":    s.cfg.ChunkSize,
 		"maxFileSize":  s.cfg.MaxFileSize,
 	}
 }
 
 func (s *server) info(w http.ResponseWriter, r *http.Request) {
-	out := map[string]any{"title": s.cfg.Title}
+	out := map[string]any{"title": s.cfg.Title, "accounts": s.cfg.ManageToken != nil}
 	if sess := s.sessions.get(r); sess != nil {
 		out["session"] = s.sessionInfo(sess)
 	}
 	reply(w, http.StatusOK, out)
 }
 
+// guess counts an attempt to log in as name, and answers the request if there
+// were too many. The caller must undo it if the password was right.
+func (s *server) guess(w http.ResponseWriter, client, name string) (undo func()) {
+	undoClient, wait := s.guesses.begin(client)
+	if undoClient != nil {
+		if s.cfg.ManageToken == nil {
+			return undoClient
+		}
+		// Unknown names count too, or the limit would tell which ones exist.
+		var undoUser func()
+		if undoUser, wait = s.guessed.begin(hexSHA256(foldName(name))); undoUser != nil {
+			return func() { undoClient(); undoUser() }
+		}
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
+	fail(w, http.StatusTooManyRequests, "too many wrong passwords, try again in a few minutes")
+	return nil
+}
+
 func (s *server) login(w http.ResponseWriter, r *http.Request) {
-	var in struct{ Password string }
+	var in struct{ Username, Password string }
 	if !readJSON(w, r, &in) {
 		return
 	}
 	client := s.client.of(r)
-	undo, wait := s.guesses.begin(client)
+	undo := s.guess(w, client, in.Username)
 	if undo == nil {
-		w.Header().Set("Retry-After", strconv.Itoa(int(math.Ceil(wait.Seconds()))))
-		fail(w, http.StatusTooManyRequests, "too many wrong passwords, try again in a few minutes")
 		return
 	}
 	select {
@@ -211,32 +249,76 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 	case <-r.Context().Done():
 		return
 	}
-	ok := len(in.Password) <= maxPasswordSize && s.cfg.PasswordHash.matches(in.Password)
+	user, hash, ok := "", s.cfg.PasswordHash, true
+	if s.cfg.ManageToken != nil {
+		user, hash, ok = s.users.find(in.Username)
+	}
+	ok = len(in.Password) <= maxPasswordSize && hash.matches(in.Password) && ok
 	<-s.hashing
 	if !ok {
 		slog.Warn("wrong password", "client", client)
-		fail(w, http.StatusUnauthorized, "wrong password")
+		msg := "wrong password"
+		if s.cfg.ManageToken != nil {
+			msg = "wrong username or password"
+		}
+		fail(w, http.StatusUnauthorized, msg)
 		return
 	}
 	undo()
 	s.sessions.drop(r)
-	cookie, sess := s.sessions.create(client)
-	s.setCookie(w, cookie, 0)
-	slog.Info("login", "client", client)
+	cookie, sess := s.sessions.create(client, user)
+	// The password may have changed meanwhile, which ended the sessions before this one existed.
+	if _, now, ok := s.users.find(user); s.cfg.ManageToken != nil && (!ok || !bytes.Equal(now.key, hash.key)) {
+		s.sessions.dropUser(user)
+		fail(w, http.StatusUnauthorized, "your password has just changed")
+		return
+	}
+	setCookie(w, cookieName, cookie, 0, http.SameSiteStrictMode)
+	slog.Info("login", "client", client, "user", user)
 	reply(w, http.StatusOK, s.sessionInfo(sess))
 }
 
-func (s *server) setCookie(w http.ResponseWriter, value string, maxAge int) {
+// replaceUsers takes the complete list of users. Who is gone or has a new
+// password is logged out.
+func (s *server) replaceUsers(w http.ResponseWriter, r *http.Request) {
+	token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	sum := sha256.Sum256([]byte(token))
+	if subtle.ConstantTimeCompare(sum[:], s.cfg.ManageToken[:]) != 1 {
+		w.Header().Set("WWW-Authenticate", "Bearer")
+		fail(w, http.StatusUnauthorized, "missing or wrong token")
+		return
+	}
+	members, err := readMembers(http.MaxBytesReader(w, r.Body, 1<<20))
+	if err == nil {
+		_, err = checkMembers(members)
+	}
+	if err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ended, err := s.users.replace(members)
+	if err != nil {
+		failWith(w, err)
+		return
+	}
+	for _, user := range ended {
+		s.sessions.dropUser(user)
+		slog.Info("password changed or removed", "user", user)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func setCookie(w http.ResponseWriter, name, value string, maxAge int, sameSite http.SameSite) {
 	http.SetCookie(w, &http.Cookie{
-		Name: cookieName, Value: value, Path: "/", MaxAge: maxAge,
-		Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode,
+		Name: name, Value: value, Path: "/", MaxAge: maxAge,
+		Secure: true, HttpOnly: true, SameSite: sameSite,
 	})
 }
 
 func (s *server) logout(w http.ResponseWriter, r *http.Request, _ *session) {
 	s.sessions.drop(r)
 	s.store.cleanup() // frees the session's unfinished uploads
-	s.setCookie(w, "", -1)
+	setCookie(w, cookieName, "", -1, http.SameSiteStrictMode)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -248,12 +330,13 @@ func (s *server) begin(w http.ResponseWriter, r *http.Request, sess *session) {
 	if !readJSON(w, r, &in) {
 		return
 	}
-	i := slices.IndexFunc(s.cfg.Destinations, func(d destination) bool { return d.ID == in.Destination })
+	own := s.users.destinationsOf(sess.user)
+	i := slices.IndexFunc(own, func(d destination) bool { return d.ID == in.Destination })
 	if i < 0 {
 		fail(w, http.StatusBadRequest, "unknown destination")
 		return
 	}
-	if encrypted := s.cfg.Destinations[i].PublicKey != ""; encrypted && (in.Name != "" || !validEnvelope(in.Envelope)) ||
+	if encrypted := own[i].PublicKey != ""; encrypted && (in.Name != "" || !validEnvelope(in.Envelope)) ||
 		!encrypted && in.Envelope != "" {
 		fail(w, http.StatusBadRequest, "the encryption settings changed, reload the page")
 		return
@@ -312,7 +395,7 @@ func (s *server) withToken(next func(http.ResponseWriter, *http.Request, string)
 		token, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		sum := sha256.Sum256([]byte(token))
 		dest := ""
-		for _, d := range s.cfg.Destinations {
+		for _, d := range s.users.allDestinations() {
 			if subtle.ConstantTimeCompare(sum[:], d.tokenHash[:]) == 1 {
 				dest = d.ID
 			}

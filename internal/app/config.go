@@ -16,14 +16,16 @@ type destination struct {
 	Label     string `json:"label"`
 	PublicKey string `json:"publicKey,omitempty"` // set: the browser must encrypt
 	tokenHash [32]byte
+	owner     string // the user it belongs to; empty with one shared password
 }
 
 type config struct {
 	Listen         string
 	DataDir        string
 	Title          string
-	PasswordHash   passwordHash
-	Destinations   []destination
+	PasswordHash   passwordHash  // one shared password
+	Destinations   []destination // for everyone who knows it
+	ManageToken    *[32]byte     // set instead of both: `dropslot manage` sends the users
 	ChunkSize      int64
 	MaxFileSize    int64
 	MaxTotalSize   int64
@@ -38,7 +40,7 @@ type config struct {
 	ClientIPHeader string
 }
 
-var destID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
+var destID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
 
 // setting reads DROPSLOT_<name>, or the file named by DROPSLOT_<name>_FILE
 // (container secrets).
@@ -108,43 +110,80 @@ func loadConfig(getenv func(string) string) (*config, error) {
 		errs = append(errs, errors.New("set DROPSLOT_TRUSTED_PROXY and DROPSLOT_CLIENT_IP_HEADER together"))
 	}
 
+	if token := str("MANAGE_TOKEN_SHA256", ""); token != "" {
+		for _, name := range []string{"PASSWORD_HASH", "DESTINATIONS"} {
+			if str(name, "") != "" {
+				errs = append(errs, fmt.Errorf("set either DROPSLOT_MANAGE_TOKEN_SHA256 or DROPSLOT_%s", name))
+			}
+		}
+		if sum, err := parseSHA256(token); err != nil {
+			errs = append(errs, fmt.Errorf("DROPSLOT_MANAGE_TOKEN_SHA256: %w", err))
+		} else {
+			c.ManageToken = &sum
+		}
+		return c, errors.Join(errs...)
+	}
+
 	var err error
 	if c.PasswordHash, err = parsePasswordHash(str("PASSWORD_HASH", "")); err != nil {
 		errs = append(errs, fmt.Errorf("DROPSLOT_PASSWORD_HASH: %w (create one with `dropslot hash-password`)", err))
 	}
 
-	seenID, seenToken := map[string]bool{}, map[[32]byte]bool{}
+	set := newDestinationSet()
 	for item := range strings.SplitSeq(str("DESTINATIONS", "inbox=Inbox"), ",") {
 		id, label, ok := strings.Cut(strings.TrimSpace(item), "=")
 		if !ok {
 			label = id
 		}
-		if !destID.MatchString(id) || label == "" || seenID[id] {
-			errs = append(errs, fmt.Errorf("DROPSLOT_DESTINATIONS: bad or repeated entry %q, want id=Label", item))
-			continue
-		}
-		seenID[id] = true
-		d := destination{ID: id, Label: label}
 		suffix := strings.ToUpper(strings.ReplaceAll(id, "-", "_"))
-		if d.PublicKey = str("PUBLIC_KEY_"+suffix, ""); d.PublicKey != "" {
-			if err := parsePublicKey(d.PublicKey); err != nil {
-				errs = append(errs, fmt.Errorf("DROPSLOT_PUBLIC_KEY_%s: %w", suffix, err))
-			}
-		}
-		name := "TOKEN_SHA256_" + suffix
-		raw, err := hex.DecodeString(str(name, ""))
-		if err != nil || len(raw) != 32 {
-			errs = append(errs, fmt.Errorf("DROPSLOT_%s: want 64 hex digits (create a token with `dropslot new-token`)", name))
-			continue
-		}
-		copy(d.tokenHash[:], raw)
-		if seenToken[d.tokenHash] {
-			errs = append(errs, fmt.Errorf("DROPSLOT_%s: every destination needs its own token", name))
-		}
-		seenToken[d.tokenHash] = true
-		c.Destinations = append(c.Destinations, d)
+		set.add(destination{ID: id, Label: label, PublicKey: str("PUBLIC_KEY_"+suffix, "")}, str("TOKEN_SHA256_"+suffix, ""))
 	}
+	c.Destinations = set.list
+	errs = append(errs, set.errs...)
 	return c, errors.Join(errs...)
+}
+
+func parseSHA256(s string) (sum [32]byte, err error) {
+	raw, err := hex.DecodeString(s)
+	if err != nil || len(raw) != 32 {
+		return sum, errors.New("want 64 hex digits (create a token with `dropslot new-token`)")
+	}
+	return [32]byte(raw), nil
+}
+
+// destinationSet collects destinations and what is wrong with them.
+type destinationSet struct {
+	list   []destination
+	errs   []error
+	ids    map[string]bool
+	tokens map[[32]byte]bool
+}
+
+func newDestinationSet() *destinationSet {
+	return &destinationSet{ids: map[string]bool{}, tokens: map[[32]byte]bool{}}
+}
+
+func (s *destinationSet) add(d destination, tokenSHA256 string) {
+	if !destID.MatchString(d.ID) || d.Label == "" || s.ids[d.ID] {
+		s.errs = append(s.errs, fmt.Errorf("bad or repeated destination %q, want an ID (a-z, 0-9, -) and a label", d.ID))
+		return
+	}
+	s.ids[d.ID] = true
+	if d.PublicKey != "" {
+		if err := parsePublicKey(d.PublicKey); err != nil {
+			s.errs = append(s.errs, fmt.Errorf("public key of %s: %w", d.ID, err))
+		}
+	}
+	var err error
+	if d.tokenHash, err = parseSHA256(tokenSHA256); err != nil {
+		s.errs = append(s.errs, fmt.Errorf("token hash of %s: %w", d.ID, err))
+		return
+	}
+	if s.tokens[d.tokenHash] {
+		s.errs = append(s.errs, fmt.Errorf("every destination needs its own token, also %s", d.ID))
+	}
+	s.tokens[d.tokenHash] = true
+	s.list = append(s.list, d)
 }
 
 func parseSize(s string) (int64, error) {

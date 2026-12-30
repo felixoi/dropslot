@@ -16,12 +16,17 @@
   <noscript><p>This page needs JavaScript to send files.</p></noscript>
 
   <form id="login" hidden>
+    <div id="username-field" class="field" hidden>
+      <label for="username">Username</label>
+      <input id="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64">
+    </div>
     <label for="password">Password</label>
     <div class="row">
       <input id="password" type="password" autocomplete="current-password" required maxlength="1024">
       <button>Continue</button>
     </div>
     <p id="login-error" class="error" role="alert"></p>
+    <p id="login-hint" class="soft" hidden>Forgot your password? Choose a new one where you turned this on.</p>
   </form>
 
   <section id="drop" hidden>

@@ -77,8 +77,12 @@ func (e *env) start() {
 		e.t.Fatal(err)
 	}
 	st.now = e.now
-	e.srv = newServer(e.cfg, st)
-	e.srv.guesses.now, e.srv.sessions.now = e.now, e.now
+	users, err := openDirectory(e.cfg)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.srv = newServer(e.cfg, st, users)
+	e.srv.guesses.now, e.srv.guessed.now, e.srv.sessions.now = e.now, e.now, e.now
 	e.ts = httptest.NewTLSServer(e.srv.handler())
 	e.t.Cleanup(func() { e.ts.Close(); st.finalizers.Wait() })
 }

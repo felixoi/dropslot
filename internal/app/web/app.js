@@ -5,7 +5,8 @@ const PARALLEL = 3; // pieces of one file at the same time
 const TRIES = 8; // per piece, with growing pauses: about two minutes in total
 const STALL = 60_000;
 
-let session = null; // { csrf, destinations: [{ id, label, publicKey? }], chunkSize, maxFileSize }
+let accounts = false; // everyone has their own username and password
+let session = null; // { csrf, username, destinations: [{ id, label, publicKey? }], chunkSize, maxFileSize }
 const queue = [];
 let running = false;
 
@@ -141,7 +142,7 @@ async function run() {
       item.show("failed", 0, err instanceof TypeError ? "connection lost" : err.message);
       if (err.status === 401) {
         for (const waiting of queue.splice(0)) waiting.show("failed", 0, "not sent: logged out");
-        showLogin("Your session ended. Enter the password and add the failed files again.");
+        showLogin("Your session ended. Log in and add the failed files again.");
       }
     }
   }
@@ -211,9 +212,11 @@ function showLogin(message = "") {
   session = null;
   $("drop").hidden = true;
   $("login").hidden = false;
+  $("username-field").hidden = $("login-hint").hidden = !accounts;
+  $("username").required = accounts;
   $("login-error").textContent = message;
   $("summary").textContent = "";
-  $("password").focus();
+  $(accounts && !$("username").value ? "username" : "password").focus();
 }
 
 function showLimit() {
@@ -243,7 +246,7 @@ $("login").addEventListener("submit", async (e) => {
   button.disabled = true;
   $("login-error").textContent = "";
   try {
-    showDrop(await api("POST", "/api/login", { password: $("password").value }));
+    showDrop(await api("POST", "/api/login", { username: $("username").value, password: $("password").value }));
     $("password").value = "";
   } catch (err) {
     $("login-error").textContent = err instanceof TypeError ? "No connection to the server." : err.message;
@@ -296,5 +299,6 @@ addEventListener("beforeunload", (e) => { if (running) e.preventDefault(); });
 
 api("GET", "/api/info").then((info) => {
   $("title").textContent = document.title = info.title;
+  accounts = info.accounts;
   info.session ? showDrop(info.session) : showLogin();
 }, () => showLogin("No connection to the server."));

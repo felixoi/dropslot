@@ -102,7 +102,7 @@ func TestOneClientCannotBlockOthers(t *testing.T) {
 	// Logging in again and again ends only the client's own sessions.
 	s := e.srv.sessions
 	for range maxSessions + 1 {
-		s.create("203.0.113.2")
+		s.create("203.0.113.2", "")
 	}
 	if len(s.byHash) != sessionsPerClient+1 {
 		t.Errorf("%d sessions", len(s.byHash))

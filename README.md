@@ -7,6 +7,7 @@ It is made for getting files from a computer you don't control (work, a friend's
 - Large files are sent in small pieces, so request limits such as Cloudflare's 100 MB don't matter. Failed pieces are retried.
 - The password can only upload. It can't list, download, overwrite or delete.
 - Several destinations, each with its own token.
+- One shared password, or [a password and destinations for each person](#several-people), who manage it themselves through your OpenID Connect provider.
 - Optional end-to-end encryption: files are encrypted in the browser, and only the fetching machine can read them.
 - One small Go program without dependencies; the image contains only the program and the list of trusted HTTPS certificate authorities.
 
@@ -43,12 +44,15 @@ Then open the page, try a wrong password, and check the log: Dropslot warns if t
 
 Use a long random password. Anyone who has it can fill the drop box up to its limits.
 
+For more than one person, see [Several people](#several-people).
+
 ## Settings
 Every setting can also be read from a file by adding `_FILE` to its name.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `DROPSLOT_PASSWORD_HASH` | required | From `hash-password` |
+| `DROPSLOT_MANAGE_TOKEN_SHA256` | – | Instead of a password and destinations: `dropslot manage` sends the users. See [Several people](#several-people) |
 | `DROPSLOT_DESTINATIONS` | `inbox=Inbox` | `id=Label`, separated by commas. IDs: `a-z`, `0-9`, `-` |
 | `DROPSLOT_TOKEN_SHA256_<ID>` | required | SHA-256 of the destination's token. ID in capitals, `-` becomes `_` |
 | `DROPSLOT_PUBLIC_KEY_<ID>` | – | Turns on encryption for this destination. From `new-key` |
@@ -76,6 +80,39 @@ HTTPS is only enforced if the proxy sends `X-Forwarded-Proto`. With two proxies 
 |---|---|
 | Cloudflare Tunnel | `CF-Connecting-IP` |
 | Caddy, Traefik, nginx (with `$proxy_add_x_forwarded_for`) | `X-Forwarded-For` |
+
+## Several people
+With one shared password, everyone sees the same destinations. Instead, each person can have their own username, password and destinations. A second Dropslot, `dropslot manage`, runs in your home network for that:
+
+1. People sign in there through your OpenID Connect provider (Authelia, Keycloak, ...), turn on their access and choose a password for the drop page. They can change it or turn it off again.
+2. It sends all usernames, password hashes and destinations to the public server, so your network stays unreachable from the internet and the public server never talks to your provider.
+
+If the public server can't be reached, it tries again every minute. It also sends everything again every 15 minutes, in case the public server lost its data.
+
+**On the public server**, set the hash of a token (`new-token`), and leave out `DROPSLOT_PASSWORD_HASH`, `DROPSLOT_DESTINATIONS` and what belongs to them:
+```ini
+DROPSLOT_MANAGE_TOKEN_SHA256=<sha256 of the token>
+```
+**At home**, run the same image with the command `manage`, a volume for `/data`, and an HTTPS reverse proxy in front:
+
+| Variable | Meaning |
+|---|---|
+| `DROPSLOT_URL` | Address of this page. Allow `<address>/callback` as redirect URI at the provider |
+| `DROPSLOT_SERVER` | Address of the public server |
+| `DROPSLOT_MANAGE_TOKEN` | The token. Whoever has it can change passwords and keys on the public server |
+| `DROPSLOT_USERS` | Who may turn it on, see below |
+| `DROPSLOT_OIDC_ISSUER`, `DROPSLOT_OIDC_CLIENT_ID`, `DROPSLOT_OIDC_CLIENT_SECRET` | Your provider. Scopes: `openid profile`, with PKCE (S256) and `client_secret_basic` |
+
+`DROPSLOT_TITLE`, `DROPSLOT_LISTEN`, `DROPSLOT_DATA_DIR` and the [proxy settings](#behind-a-proxy) work here too. The users are a JSON list, best in a file (`DROPSLOT_USERS_FILE`). `username` is the provider's `preferred_username` in lower case. IDs and tokens must be different for all destinations:
+```json
+[{
+  "username": "anna",
+  "destinations": [
+    {"id": "anna-documents", "label": "Documents", "token_sha256": "<sha256>", "public_key": "<public key>"}
+  ]
+}]
+```
+Restart it after a change. Who is no longer listed loses access at once. Who only turned it off still gets the files that are waiting.
 
 ## Fetching
 On the machine that should get the files, run `dropslot fetch` regularly, for example every minute from a systemd timer:
@@ -137,19 +174,20 @@ Unfinished uploads are never listed. For encrypted files, `name` is empty, `enve
 `name` was chosen by the uploader. Dropslot removes folders, control characters and overlong parts, but it can still start with `-` or `.`, contain quotes and spaces, or repeat an earlier name. Never put it in a shell command unquoted, and never let it overwrite an existing file.
 
 ## Security
-- The password is stored as PBKDF2-HMAC-SHA256 (600,000 rounds), the tokens as SHA-256 of 256 random bits.
-- Wrong passwords: 5 per client (IPv6: per /64 network) and 600 in total within 15 minutes. An attacker with 120 or more addresses can use up the total and block new logins for as long as they continue. Running sessions and the fetch API are not affected.
+- Passwords are stored as PBKDF2-HMAC-SHA256 (600,000 rounds), the tokens as SHA-256 of 256 random bits.
+- Wrong passwords: 5 per client (IPv6: per /64 network), 30 per username and 600 in total within 15 minutes. An attacker with 120 or more addresses can use up the total and block new logins for as long as they continue, or with 6 those of one username. Running sessions and the fetch API are not affected.
 - One client can use at most half of the upload places, 8 of 32 connections for pieces, and 20 sessions, so it can't easily block the others. Anyone with the password can still fill the storage.
 - Files are stored under random names; the original name is only metadata. Downloads are always sent as attachments.
+- A new password, or turning access off, ends all of that person's sessions.
 - Space is reserved when an upload starts. Pieces are streamed to disk and checked against a SHA-256 made in the browser.
 - Sessions and unfinished uploads end when the server restarts. Completed files stay.
 
 ## Development
 | Folder | Content |
 |---|---|
-| `cmd/dropslot` | The command: `serve`, `fetch`, `health`, `hash-password`, `new-token`, `new-key` |
-| `internal/app` | The service: configuration, login, storage, HTTP, encryption, fetching, and the tests |
-| `internal/app/web` | The web page |
+| `cmd/dropslot` | The command: `serve`, `manage`, `fetch`, `health`, `hash-password`, `new-token`, `new-key` |
+| `internal/app` | The service: configuration, login, storage, HTTP, encryption, fetching, managing users, and the tests |
+| `internal/app/web` | The web pages |
 | `examples` | Compose file |
 
 ```bash
