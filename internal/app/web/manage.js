@@ -29,6 +29,7 @@ function show(info, message = "") {
   const late = info.sent || !on && !message ? "" : "The drop page can't be reached right now. It gets this change as soon as it can, usually within a minute.";
   $("note").textContent = [message, late].filter(Boolean).join(" ");
   $("who").textContent = info.username;
+  $("who").dataset.initial = info.username.slice(0, 1);
   $("username").value = info.username;
   form(!on);
 }

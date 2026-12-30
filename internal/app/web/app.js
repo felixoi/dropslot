@@ -246,6 +246,7 @@ function showDrop(info) {
   $("login").hidden = true;
   $("drop").hidden = $("account").hidden = false;
   $("who").textContent = accounts ? info.username : "";
+  $("who").dataset.initial = $("who").textContent.slice(0, 1);
 }
 
 $("login").addEventListener("submit", async (e) => {

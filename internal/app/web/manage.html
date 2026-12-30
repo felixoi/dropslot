@@ -10,16 +10,18 @@
 <script src="/manage.js" defer></script>
 </head>
 <body>
+<header>
+  <img src="/icon.svg" alt="" width="36" height="36">
+  <h1 id="title">Drop files</h1>
+  <p id="account" hidden><span id="who"></span><button id="logout" type="button">Log out</button></p>
+</header>
 <main>
-  <header>
-    <h1 id="title">Drop files</h1>
-    <p id="account" hidden><span id="who"></span><button id="logout" type="button" class="quiet">Log out</button></p>
-  </header>
   <noscript><p>This page needs JavaScript.</p></noscript>
 
   <section id="signed-out" class="box" hidden>
     <div class="slot shut" aria-hidden="true"></div>
-    <p>Send files to your own accounts from any computer. Sign in to turn it on or to change your password.</p>
+    <h2>Send files from any computer</h2>
+    <p>They go to your own accounts. Sign in to turn it on or to change your password.</p>
     <a class="button" href="/login">Sign in</a>
   </section>
 

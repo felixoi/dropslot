@@ -11,15 +11,17 @@
 <script src="/app.js" defer></script>
 </head>
 <body>
+<header>
+  <img src="/icon.svg" alt="" width="36" height="36">
+  <h1 id="title">Drop files</h1>
+  <p id="account" hidden><span id="who"></span><button id="logout" type="button">Log out</button></p>
+</header>
 <main>
-  <header>
-    <h1 id="title">Drop files</h1>
-    <p id="account" hidden><span id="who"></span><button id="logout" type="button" class="quiet">Log out</button></p>
-  </header>
   <noscript><p>This page needs JavaScript to send files.</p></noscript>
 
   <form id="login" class="box" hidden>
     <div class="slot shut" aria-hidden="true"></div>
+    <h2>Log in to send files</h2>
     <div id="username-field" class="field" hidden>
       <label for="username">Username</label>
       <input id="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="64">
