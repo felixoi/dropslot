@@ -48,14 +48,14 @@ jobs:
         run: |
           hash=$(echo "only-for-this-test" | docker run --rm -i dropslot:test hash-password)
           token=$(printf t | sha256sum | cut -d' ' -f1)
-          docker run -d --name t --read-only --cap-drop ALL --security-opt no-new-privileges \
+          docker run -d --name smoke --read-only --cap-drop ALL --security-opt no-new-privileges \
             --memory 256m --pids-limit 64 -v testdata:/data \
             -e DROPSLOT_PASSWORD_HASH="$hash" -e DROPSLOT_TOKEN_SHA256_INBOX="$token" dropslot:test
           for _ in $(seq 30); do
-            [ "$(docker inspect -f '{{.State.Health.Status}}' t)" = healthy ] && exit 0
+            [ "$(docker inspect -f '{{.State.Health.Status}}' smoke)" = healthy ] && exit 0
             sleep 1
           done
-          docker logs t
+          docker logs smoke
           exit 1
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
