@@ -63,6 +63,7 @@ const (
 
 type upload struct {
 	id, owner, dest string
+	client          string
 	name, envelope  string
 	size            int64
 	f               *os.File
@@ -102,11 +103,7 @@ func openStore(cfg *config) (*store, error) {
 		files:     map[string]*diskMeta{},
 	}
 	s.free = func() (int64, error) {
-		var st syscall.Statfs_t
-		if err := syscall.Statfs(cfg.DataDir, &st); err != nil {
-			return 0, err
-		}
-		return int64(st.Bavail) * int64(st.Bsize), nil
+		return freeSpace(cfg.DataDir)
 	}
 	// Uploads can't continue after a restart: their sessions are gone too.
 	if err := os.RemoveAll(s.partial); err != nil {
@@ -151,13 +148,13 @@ func openStore(cfg *config) (*store, error) {
 func (s *store) bin(id string) string { return filepath.Join(s.ready, id+".bin") }
 
 // begin reserves space for a new upload. It has either a name or an envelope.
-func (s *store) begin(owner, dest, name, envelope string, size int64) (*upload, error) {
+func (s *store) begin(client, owner, dest, name, envelope string, size int64) (*upload, error) {
 	if size < 0 || size > s.cfg.MaxFileSize {
 		return nil, errTooLarge
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	used, active := int64(0), 0
+	used, active, own := int64(0), 0, 0
 	for _, f := range s.files {
 		used += f.Size
 	}
@@ -165,9 +162,13 @@ func (s *store) begin(owner, dest, name, envelope string, size int64) (*upload, 
 		if u.state == stateUploading || u.state == stateFinishing {
 			used += u.size
 			active++
+			if u.client == client {
+				own++
+			}
 		}
 	}
-	if active >= s.cfg.MaxUploads {
+	// One client gets at most half of the places.
+	if active >= s.cfg.MaxUploads || own >= (s.cfg.MaxUploads+1)/2 {
 		return nil, errTooMany
 	}
 	free, err := s.free()
@@ -179,7 +180,7 @@ func (s *store) begin(owner, dest, name, envelope string, size int64) (*upload, 
 	}
 
 	u := &upload{
-		id: randomID(), owner: owner, dest: dest, envelope: envelope, size: size,
+		id: randomID(), client: client, owner: owner, dest: dest, envelope: envelope, size: size,
 		last: s.now(), state: stateUploading,
 	}
 	if envelope == "" {
@@ -243,7 +244,6 @@ func (s *store) writeChunk(owner, id string, n int, sum string, body io.Reader) 
 	}
 	u.chunks[n] = chunkBusy
 	u.busy++
-	u.last = s.now()
 	s.mu.Unlock()
 
 	h := sha256.New()
@@ -262,11 +262,11 @@ func (s *store) writeChunk(owner, id string, n int, sum string, body io.Reader) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u.busy--
-	u.last = s.now()
 	if err != nil {
 		u.chunks[n] = chunkMissing
-		return err
+		return err // doesn't count as activity, or bad pieces could hold the space forever
 	}
+	u.last = s.now()
 	u.chunks[n] = chunkDone
 	u.missing--
 	return nil
@@ -350,6 +350,14 @@ func writeSynced(path string, b []byte) error {
 	return errors.Join(err, f.Sync(), f.Close())
 }
 
+func freeSpace(dir string) (int64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return 0, err
+	}
+	return int64(st.Bavail) * int64(st.Bsize), nil
+}
+
 func syncDir(path string) error {
 	d, err := os.Open(path)
 	if err != nil {
@@ -419,6 +427,17 @@ func (s *store) removeLocked(id string) error {
 		return fmt.Errorf("delete metadata: %w", err)
 	}
 	return nil
+}
+
+// abandon gives up a session's unfinished uploads; the next cleanup deletes them.
+func (s *store) abandon(owner string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, u := range s.uploads {
+		if u.owner == owner && u.state == stateUploading {
+			u.last = time.Time{}
+		}
+	}
 }
 
 // cleanup deletes abandoned uploads and files nobody fetched in time.

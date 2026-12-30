@@ -20,7 +20,8 @@ import (
 func (e *env) fetcher(token string, key hpke.PrivateKey) *fetcher {
 	c := *e.ts.Client()
 	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &fetcher{base: e.ts.URL, token: token, dir: e.t.TempDir(), key: key, client: &c, stall: 10 * time.Second}
+	return &fetcher{base: e.ts.URL, token: token, dir: e.t.TempDir(), key: key, client: &c, stall: 10 * time.Second,
+		maxSize: 1 << 20, free: func() (int64, error) { return 1 << 30, nil }}
 }
 
 func (b *browser) uploadSealed(public, name string, data []byte) string {
@@ -48,6 +49,12 @@ func contents(t *testing.T, dir string) map[string]string {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
+		if e.Name() == workDir {
+			if parts, _ := filepath.Glob(filepath.Join(dir, workDir, "*.part")); len(parts) != 0 {
+				t.Errorf("unfinished files left: %v", parts)
+			}
+			continue
+		}
 		b, _ := os.ReadFile(filepath.Join(dir, e.Name()))
 		out[e.Name()] = string(b)
 	}
@@ -74,7 +81,8 @@ func TestFetchEncrypted(t *testing.T) {
 	})
 
 	f := e.fetcher(tokenA, key)
-	os.WriteFile(filepath.Join(f.dir, tempPrefix+"old.part"), []byte("left by a crash"), 0o600)
+	os.Mkdir(filepath.Join(f.dir, workDir), 0o700)
+	os.WriteFile(filepath.Join(f.dir, workDir, "old.part"), []byte("left by a crash"), 0o600)
 	if err := f.run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -209,5 +217,84 @@ func TestFetchSettings(t *testing.T) {
 	f := &fetcher{dir: dir}
 	if err := f.run(context.Background()); err == nil || !strings.Contains(err.Error(), "another fetch") {
 		t.Errorf("not locked: %v", err)
+	}
+}
+
+// An uploader's file name must never look like one of our own temporary files.
+func TestFetchKeepsOddNames(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, nil)
+	b := e.loggedIn()
+	names := []string{".dropslot-x.part", workDir, "old.part", ".dropslot/x.part"}
+	for _, n := range names {
+		b.upload("paperless", n, []byte("x"))
+	}
+	f := e.fetcher(tokenA, nil)
+	for range 2 { // the second run cleans up
+		if err := f.run(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := contents(t, f.dir)
+	for _, n := range []string{".dropslot-x.part", workDir + " (2)", "old.part", "x.part"} {
+		delete(got, n)
+	}
+	if left := contents(t, f.dir); len(left) != len(names) || len(got) != 0 {
+		t.Fatalf("%v", left)
+	}
+}
+
+// A file that its uploader sealed wrongly is downloaded once, not every minute.
+func TestFetchUnreadableOnce(t *testing.T) {
+	t.Parallel()
+	key, public := newTestKey(t)
+	e := newEnv(t, map[string]string{"DROPSLOT_PUBLIC_KEY_PAPERLESS": public})
+	b := e.loggedIn()
+	envelope, content := seal(t, public, sealedMeta{"a", 500, 100}, randomBytes(500))
+	content[len(content)-1] ^= 1
+	in, _ := json.Marshal(map[string]any{"destination": "paperless", "envelope": envelope, "size": len(content)})
+	var u struct{ ID string }
+	json.Unmarshal(b.want(201, "POST", "/api/uploads", bytes.NewReader(in), nil), &u)
+	b.chunk(u.ID, 0, content, hexSum(content))
+	b.finish(u.ID)
+	b.uploadSealed(public, "good", []byte("good"))
+
+	f := e.fetcher(tokenA, key)
+	if f.run(context.Background()) == nil {
+		t.Fatal("no error at the first try")
+	}
+	// Take the content away: a second download would fail.
+	os.Remove(e.srv.store.bin(u.ID))
+	if err := f.run(context.Background()); err != nil {
+		t.Fatal("tried again:", err)
+	}
+	if got := contents(t, f.dir); len(got) != 1 || got["good"] != "good" {
+		t.Fatalf("%v", got)
+	}
+	e.browser().want(204, "DELETE", "/fetch/v1/files/"+u.ID, nil, bearer(tokenA))
+	if err := f.run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(f.note(u.ID)); err == nil {
+		t.Error("note kept after the file is gone")
+	}
+}
+
+func TestFetchLimits(t *testing.T) {
+	t.Parallel()
+	e := newEnv(t, nil)
+	e.loggedIn().upload("paperless", "a", make([]byte, 1000))
+	f := e.fetcher(tokenA, nil)
+	for _, c := range []struct {
+		maxSize, minFree, free int64
+		ok                     bool
+	}{{999, 0, 1 << 30, false}, {1000, 100, 1099, false}, {1000, 100, 1100, true}} {
+		f.maxSize, f.minFree, f.free = c.maxSize, c.minFree, func() (int64, error) { return c.free, nil }
+		if err := f.run(context.Background()); (err == nil) != c.ok {
+			t.Errorf("%+v: %v", c, err)
+		}
+	}
+	if len(contents(t, f.dir)) != 1 {
+		t.Error("not fetched")
 	}
 }

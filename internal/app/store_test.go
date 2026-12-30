@@ -152,7 +152,7 @@ func TestHostileNames(t *testing.T) {
 func TestCaps(t *testing.T) {
 	t.Parallel()
 	e := newEnv(t, map[string]string{
-		"DROPSLOT_MAX_FILE_SIZE": "2KiB", "DROPSLOT_MAX_TOTAL_SIZE": "5KiB", "DROPSLOT_MAX_UPLOADS": "3", "DROPSLOT_MAX_FILES": "4",
+		"DROPSLOT_MAX_FILE_SIZE": "2KiB", "DROPSLOT_MAX_TOTAL_SIZE": "5KiB", "DROPSLOT_MAX_UPLOADS": "6", "DROPSLOT_MAX_FILES": "4",
 	})
 	b := e.loggedIn()
 	check := func(size int64, want int) {
@@ -169,7 +169,7 @@ func TestCaps(t *testing.T) {
 	check(1025, 507) // unfinished uploads count with their full size
 	check(1024, 201)
 	check(0, 201)
-	check(0, 429) // three at once
+	check(0, 429) // three at once: half of the places
 	e.advance(e.cfg.PartialTimeout)
 	e.srv.store.cleanup()
 	b = e.loggedIn()

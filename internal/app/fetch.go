@@ -18,12 +18,16 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
 )
 
-const tempPrefix = ".dropslot-"
+// workDir is a folder inside the output folder, so that a finished file can be
+// moved out in one step. It holds unfinished downloads (<id>.part) and notes
+// about files that can never be read (<id>.unreadable).
+const workDir = ".dropslot"
 
 var fileID = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
@@ -34,6 +38,8 @@ type fetcher struct {
 	key              hpke.PrivateKey // nil: files are expected unencrypted
 	client           *http.Client
 	stall            time.Duration
+	maxSize, minFree int64
+	free             func() (int64, error)
 }
 
 // Fetch downloads everything that waits in one destination, then ends.
@@ -65,6 +71,21 @@ func newFetcher(getenv func(string) string) (*fetcher, error) {
 			// A redirect could carry the token somewhere else.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
+	}
+	f.free = func() (int64, error) { return freeSpace(f.dir) }
+	for _, l := range []struct {
+		name, def string
+		to        *int64
+	}{{"MAX_FILE_SIZE", "20GiB", &f.maxSize}, {"MIN_FREE_SPACE", "5GiB", &f.minFree}} {
+		v := get(l.name)
+		if v == "" {
+			v = l.def
+		}
+		n, err := parseSize(v)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("DROPSLOT_%s: %w", l.name, err))
+		}
+		*l.to = n
 	}
 	u, err := url.Parse(f.base)
 	if err != nil || u.Host == "" || u.Scheme != "https" && !(u.Scheme == "http" && isLoopback(u.Hostname())) {
@@ -101,17 +122,41 @@ func (f *fetcher) run(ctx context.Context) error {
 	}
 	// Closing alone keeps the lock while a child process still holds a copy of d.
 	defer syscall.Flock(int(d.Fd()), syscall.LOCK_UN)
-	old, _ := filepath.Glob(filepath.Join(f.dir, tempPrefix+"*.part"))
-	for _, path := range old {
-		os.Remove(path)
+	work := filepath.Join(f.dir, workDir)
+	if err := os.Mkdir(work, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	if st, err := os.Lstat(work); err != nil || !st.IsDir() {
+		return fmt.Errorf("%s must be a folder", work)
+	}
+	old, err := os.ReadDir(work)
+	if err != nil {
+		return err
+	}
+	for _, e := range old {
+		if strings.HasSuffix(e.Name(), ".part") {
+			os.Remove(filepath.Join(work, e.Name()))
+		}
 	}
 
 	files, err := f.list(ctx)
 	if err != nil {
 		return fmt.Errorf("list files: %w", err)
 	}
+	for _, e := range old { // forget notes about files that are gone
+		id, ok := strings.CutSuffix(e.Name(), ".unreadable")
+		if ok && !slices.ContainsFunc(files, func(s storedFile) bool { return s.ID == id }) {
+			os.Remove(filepath.Join(work, e.Name()))
+		}
+	}
 	failed := 0
 	for _, file := range files {
+		if fileID.MatchString(file.ID) {
+			if _, err := os.Lstat(f.note(file.ID)); err == nil {
+				slog.Warn("skipped: this file can't be decrypted and will expire on the server", "id", file.ID)
+				continue
+			}
+		}
 		if err := f.one(ctx, file); err != nil {
 			slog.Error("file not fetched", "id", file.ID, "err", err)
 			failed++
@@ -124,6 +169,10 @@ func (f *fetcher) run(ctx context.Context) error {
 		return fmt.Errorf("%d of %d files not fetched", failed, len(files))
 	}
 	return nil
+}
+
+func (f *fetcher) note(id string) string {
+	return filepath.Join(f.dir, workDir, id+".unreadable")
 }
 
 func (f *fetcher) request(ctx context.Context, method, path string, want int) (*http.Response, error) {
@@ -161,6 +210,14 @@ func (f *fetcher) one(ctx context.Context, file storedFile) error {
 	if !fileID.MatchString(file.ID) || file.Size < 0 {
 		return errors.New("server sent a malformed entry")
 	}
+	if file.Size > f.maxSize {
+		return errors.New("larger than DROPSLOT_MAX_FILE_SIZE")
+	}
+	if free, err := f.free(); err != nil {
+		return err
+	} else if file.Size > free-f.minFree {
+		return errors.New("not enough free space (DROPSLOT_MIN_FREE_SPACE)")
+	}
 	if f.key == nil && file.Envelope != "" {
 		return errors.New("file is encrypted, but DROPSLOT_PRIVATE_KEY is not set")
 	}
@@ -177,7 +234,7 @@ func (f *fetcher) one(ctx context.Context, file storedFile) error {
 		name, size = o.meta.Name, o.meta.Size
 	}
 
-	temp := filepath.Join(f.dir, tempPrefix+file.ID+".part")
+	temp := filepath.Join(f.dir, workDir, file.ID+".part")
 	defer os.Remove(temp)
 	if err := f.download(ctx, file, o, temp); err != nil {
 		return err
@@ -202,7 +259,8 @@ func (f *fetcher) one(ctx context.Context, file storedFile) error {
 
 // download checks size and SHA-256 of what arrives and writes the plain content.
 func (f *fetcher) download(ctx context.Context, file storedFile, o *opener, temp string) error {
-	ctx, cancel := context.WithCancel(ctx)
+	// At least 50 KiB/s on average, so a server can't keep the job busy forever.
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute+time.Duration(file.Size/(50<<10))*time.Second)
 	defer cancel()
 	idle := time.AfterFunc(f.stall, cancel)
 	defer idle.Stop()
@@ -224,11 +282,24 @@ func (f *fetcher) download(ctx context.Context, file storedFile, o *opener, temp
 	} else {
 		_, err = io.Copy(out, body)
 	}
-	if err != nil {
+	unreadable := errors.Is(err, errUnreadable)
+	if err != nil && !unreadable {
 		return err
+	}
+	if unreadable { // find out whether the uploader or the transfer is to blame
+		if _, err := io.Copy(io.Discard, body); err != nil {
+			return err
+		}
 	}
 	if body.n != file.Size || hex.EncodeToString(sum.Sum(nil)) != file.SHA256 {
 		return errors.New("size or SHA-256 differs from the list")
+	}
+	if unreadable {
+		// Exactly what was uploaded: downloading it again can't help.
+		if err := os.WriteFile(f.note(file.ID), nil, 0o600); err != nil {
+			return err
+		}
+		return err
 	}
 	return errors.Join(out.Sync(), out.Close())
 }
@@ -251,6 +322,9 @@ func (c *countingReader) Read(p []byte) (int, error) {
 func place(temp, dir, name string) (string, error) {
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
+	if stem == "" { // a name such as .config
+		stem, ext = name, ""
+	}
 	for i := 1; i < 10_000; i++ {
 		path := filepath.Join(dir, name)
 		if i > 1 {

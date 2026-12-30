@@ -34,7 +34,9 @@ docker run --rm ghcr.io/felixoi/dropslot new-key
 ```ini
 DROPSLOT_PUBLIC_KEY_DOCUMENTS=<public key>
 ```
-Then start [`examples/compose.yml`](examples/compose.yml) behind an HTTPS reverse proxy. HTTPS is required: the login cookie is only sent over HTTPS (or to `localhost`).
+Then start [`examples/compose.yml`](examples/compose.yml) behind an HTTPS reverse proxy. HTTPS is required: the login cookie is only sent over HTTPS (or to `localhost`), and requests that the proxy marks with `X-Forwarded-Proto: http` are redirected.
+
+The example trusts a proxy on the same machine that sets `X-Forwarded-For`. For any other proxy, change the two settings under [Behind a proxy](#behind-a-proxy).
 
 Use a long random password. Anyone who has it can fill the drop box up to its limits.
 
@@ -60,7 +62,8 @@ Every setting can also be read from a file by adding `_FILE` to its name.
 | `DROPSLOT_TRUSTED_PROXY`, `DROPSLOT_CLIENT_IP_HEADER` | – | See below |
 | `DROPSLOT_LISTEN`, `DROPSLOT_DATA_DIR` | `:8080`, `/data` | |
 
-**Behind a proxy**, set both of these, or all visitors share one limit for wrong passwords. `DROPSLOT_TRUSTED_PROXY` is the proxy's host name, IP or network (CIDR); the header is ignored from anyone else. The proxy must set or append to the header itself.
+### Behind a proxy
+Set `DROPSLOT_TRUSTED_PROXY` and `DROPSLOT_CLIENT_IP_HEADER`, or all visitors share one limit for wrong passwords and anyone can lock out everyone else. Dropslot logs a warning if they are missing. `DROPSLOT_TRUSTED_PROXY` is the proxy's host name, IP or network (CIDR); the header is ignored from anyone else. The proxy must set or append to the header itself.
 
 | Proxy | `DROPSLOT_CLIENT_IP_HEADER` |
 |---|---|
@@ -78,7 +81,9 @@ DROPSLOT_TOKEN=<token of one destination>
 DROPSLOT_PRIVATE_KEY=<private key, if the destination has one>
 DROPSLOT_OUTPUT_DIR=/out
 ```
-It downloads every waiting file, checks and decrypts it, and deletes it on the server once it is safely in the folder. It never overwrites a file: a second `scan.pdf` becomes `scan (2).pdf`. Unfinished downloads are hidden files named `.dropslot-….part`. If something can't be verified, the file stays on the server and the command ends with an error. With a private key set, unencrypted files are refused.
+It downloads every waiting file, checks and decrypts it, and deletes it on the server once it is safely in the folder. It never overwrites a file: a second `scan.pdf` becomes `scan (2).pdf`. Unfinished downloads are in the hidden folder `.dropslot` inside it. If something can't be verified, the file stays on the server and the command ends with an error. With a private key set, unencrypted files are refused. A file that its uploader encrypted wrongly is reported once and then skipped until it expires.
+
+Names come from the uploader, so a file can also be a hidden one such as `.config`. Two optional settings protect the disk from a hacked server: `DROPSLOT_MAX_FILE_SIZE` (default `20GiB`) and `DROPSLOT_MIN_FREE_SPACE` (default `5GiB`, always left free).
 
 If the job dies between the last two steps, a file is delivered twice, never lost.
 
@@ -126,7 +131,8 @@ Unfinished uploads are never listed. For encrypted files, `name` is empty, `enve
 
 ## Security
 - The password is stored as PBKDF2-HMAC-SHA256 (600,000 rounds), the tokens as SHA-256 of 256 random bits.
-- Wrong passwords: 5 per client (IPv6: per /64 network) and 60 in total within 15 minutes. The total limit means an attacker with many addresses can block new logins for a while. Running sessions and the fetch API continue.
+- Wrong passwords: 5 per client (IPv6: per /64 network) and 600 in total within 15 minutes. An attacker with 120 or more addresses can use up the total and block new logins for as long as they continue. Running sessions and the fetch API are not affected.
+- One client can use at most half of the upload places, 8 of 32 connections for pieces, and 20 sessions, so it can't easily block the others. Anyone with the password can still fill the storage.
 - Files are stored under random names; the original name is only metadata. Downloads are always sent as attachments.
 - Space is reserved when an upload starts. Pieces are streamed to disk and checked against a SHA-256 made in the browser.
 - Sessions and unfinished uploads end when the server restarts. Completed files stay.

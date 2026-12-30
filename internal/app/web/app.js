@@ -251,8 +251,27 @@ $("login").addEventListener("submit", async (e) => {
     button.disabled = false;
   }
 });
+// The cookie can only be removed by the server, so its answer matters.
+async function logout() {
+  try {
+    await api("POST", "/api/logout");
+  } catch (err) {
+    if (err.status === 401) return; // already logged out
+    if (err.status !== 403) throw err;
+    // Another tab logged in again, so this one has an old CSRF token.
+    const info = await api("GET", "/api/info");
+    if (!info.session) return;
+    session = info.session;
+    await api("POST", "/api/logout");
+  }
+}
 $("logout").addEventListener("click", async () => {
-  await api("POST", "/api/logout").catch(() => {});
+  try {
+    await logout();
+  } catch {
+    $("summary").textContent = "You are still logged in: log out failed. Try again.";
+    return;
+  }
   $("files").replaceChildren();
   showLogin();
 });

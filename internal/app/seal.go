@@ -26,6 +26,9 @@ const (
 	maxEnvelopeSize = 4096
 )
 
+// errUnreadable means that the content doesn't belong to its envelope.
+var errUnreadable = errors.New("can't decrypt the content")
+
 type sealedMeta struct {
 	Name  string `json:"name"`
 	Size  int64  `json:"size"`
@@ -113,11 +116,11 @@ func (o *opener) decrypt(dst io.Writer, src io.Reader) error {
 	for left := o.meta.Size; left > 0; {
 		n := min(left, o.meta.Piece)
 		if _, err := io.ReadFull(src, buf[:n+sealOverhead]); err != nil {
-			return fmt.Errorf("file is cut short: %w", err)
+			return fmt.Errorf("%w: cut short: %w", errUnreadable, err)
 		}
 		plain, err := o.recipient.Open(nil, buf[:n+sealOverhead])
 		if err != nil {
-			return errors.New("can't decrypt: damaged data")
+			return errUnreadable
 		}
 		if _, err := dst.Write(plain); err != nil {
 			return err
@@ -125,7 +128,7 @@ func (o *opener) decrypt(dst io.Writer, src io.Reader) error {
 		left -= n
 	}
 	if n, err := io.ReadFull(src, make([]byte, 1)); n != 0 || err != io.EOF {
-		return errors.New("unexpected data after the end of the file")
+		return fmt.Errorf("%w: too long", errUnreadable)
 	}
 	return nil
 }

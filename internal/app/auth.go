@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/netip"
@@ -81,7 +82,7 @@ func randomID() string {
 const (
 	guessWindow     = 15 * time.Minute
 	guessesPerIP    = 5
-	guessesOverall  = 60
+	guessesOverall  = 600 // needs 120 addresses, so one visitor can't lock out the others
 	maxPasswordSize = 1024
 )
 
@@ -138,12 +139,14 @@ func (l *guessLimiter) begin(client string) (undo func(), wait time.Duration) {
 // --- Sessions (memory only: a restart logs everyone out) ---
 
 const (
-	cookieName  = "__Host-dropslot"
-	maxSessions = 200
+	cookieName        = "__Host-dropslot"
+	maxSessions       = 500
+	sessionsPerClient = 20
 )
 
 type session struct {
 	id, csrf      string
+	client        string
 	created, used time.Time
 }
 
@@ -154,24 +157,36 @@ type sessions struct {
 	now       func() time.Time
 }
 
-func (s *sessions) create() (cookie string, sess *session) {
+// create starts a session. A client that opens too many ends its own oldest
+// one, not somebody else's.
+func (s *sessions) create(client string) (cookie string, sess *session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := s.now()
-	var oldest [32]byte
-	var oldestUsed time.Time
+	var oldest, ownOldest [32]byte
+	own := 0
 	for h, x := range s.byHash {
 		if s.expired(x, now) {
 			delete(s.byHash, h)
-		} else if oldestUsed.IsZero() || x.used.Before(oldestUsed) {
-			oldest, oldestUsed = h, x.used
+			continue
+		}
+		if o := s.byHash[oldest]; o == nil || x.used.Before(o.used) {
+			oldest = h
+		}
+		if x.client == client {
+			own++
+			if o := s.byHash[ownOldest]; o == nil || x.used.Before(o.used) {
+				ownOldest = h
+			}
 		}
 	}
-	if len(s.byHash) >= maxSessions {
+	if own >= sessionsPerClient {
+		delete(s.byHash, ownOldest)
+	} else if len(s.byHash) >= maxSessions {
 		delete(s.byHash, oldest)
 	}
 	cookie = randomToken()
-	sess = &session{id: randomID(), csrf: randomToken(), created: now, used: now}
+	sess = &session{id: randomID(), csrf: randomToken(), client: client, created: now, used: now}
 	s.byHash[sha256.Sum256([]byte(cookie))] = sess
 	return cookie, sess
 }
@@ -222,6 +237,7 @@ type clientIP struct {
 	mu       sync.Mutex
 	resolved []string
 	at       time.Time
+	warn     sync.Once
 }
 
 func newClientIP(proxy, header string) *clientIP {
@@ -240,6 +256,12 @@ func (c *clientIP) of(r *http.Request) string {
 		return "unknown"
 	}
 	peer := ap.Addr().Unmap().WithZone("")
+	if c.header == "" && (r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("CF-Connecting-IP") != "") {
+		c.warn.Do(func() {
+			slog.Warn("behind a proxy, but DROPSLOT_TRUSTED_PROXY and DROPSLOT_CLIENT_IP_HEADER are not set: " +
+				"all visitors share one limit for wrong passwords")
+		})
+	}
 	if c.header != "" && c.trusted(r.Context(), peer) {
 		// Last entry of the last header line: the one the nearest proxy added.
 		if v := r.Header.Values(c.header); len(v) > 0 {
@@ -265,9 +287,15 @@ func (c *clientIP) trusted(ctx context.Context, peer netip.Addr) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if time.Since(c.at) > 10*time.Second {
-		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		// The result is for everyone, so a visitor who disconnects must not
+		// cancel it, and a failed lookup must not replace a good one.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
-		c.resolved, _ = c.lookup(ctx, c.proxy)
+		if found, err := c.lookup(ctx, c.proxy); err == nil {
+			c.resolved = found
+		} else {
+			slog.Warn("could not look up the trusted proxy", "err", err)
+		}
 		c.at = time.Now()
 	}
 	for _, s := range c.resolved {

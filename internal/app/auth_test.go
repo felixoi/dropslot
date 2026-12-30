@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"strings"
@@ -176,4 +177,28 @@ func TestSessionAndCSRF(t *testing.T) {
 	b = e.loggedIn()
 	b.want(204, "POST", "/api/logout", nil, nil)
 	b.want(401, "POST", "/api/uploads", strings.NewReader(body), nil)
+}
+
+func TestProxyLookupIsShared(t *testing.T) {
+	t.Parallel()
+	ip := newClientIP("tunnel", "CF-Connecting-IP")
+	fail := false
+	ip.lookup = func(ctx context.Context, _ string) ([]string, error) {
+		if fail || ctx.Err() != nil {
+			return nil, errors.New("lookup failed")
+		}
+		return []string{"10.0.0.2"}, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // the visitor is already gone
+	r := httptest.NewRequest("GET", "/", nil).WithContext(ctx)
+	r.RemoteAddr = "10.0.0.2:1"
+	r.Header.Set("CF-Connecting-IP", "203.0.113.9")
+	if got := ip.of(r); got != "203.0.113.9" {
+		t.Errorf("cancelled request: %s", got)
+	}
+	fail, ip.at = true, time.Time{}
+	if got := ip.of(r); got != "203.0.113.9" {
+		t.Errorf("failed lookup replaced the good one: %s", got)
+	}
 }

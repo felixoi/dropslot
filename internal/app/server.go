@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -23,6 +24,7 @@ const (
 	stallTimeout  = 60 * time.Second // no byte moved for this long
 	chunkTimeout  = 15 * time.Minute // one piece in total
 	maxChunkConns = 32
+	chunksPerIP   = 8 // the page uses 3
 )
 
 type server struct {
@@ -32,7 +34,7 @@ type server struct {
 	guesses  *guessLimiter
 	client   *clientIP
 	hashing  chan struct{} // one password check at a time, they cost CPU on purpose
-	chunks   chan struct{}
+	chunks   *slots
 }
 
 func newServer(cfg *config, st *store) *server {
@@ -43,7 +45,7 @@ func newServer(cfg *config, st *store) *server {
 		guesses:  &guessLimiter{now: time.Now},
 		client:   newClientIP(cfg.TrustedProxy, cfg.ClientIPHeader),
 		hashing:  make(chan struct{}, 1),
-		chunks:   make(chan struct{}, maxChunkConns),
+		chunks:   &slots{used: map[string]int{}},
 	}
 }
 
@@ -100,6 +102,16 @@ func (s *server) common(next http.Handler) http.Handler {
 		h.Set("Strict-Transport-Security", "max-age=31536000")
 		h.Set("X-Robots-Tag", "noindex, nofollow")
 		h.Set("Cache-Control", "no-store")
+		// The password must never travel unencrypted. Proxies, Cloudflare
+		// included, say here how the visitor reached them.
+		if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "http") {
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				fail(w, http.StatusForbidden, "HTTPS is required")
+				return
+			}
+			http.Redirect(w, r, "https://"+r.Host+r.URL.RequestURI(), http.StatusPermanentRedirect)
+			return
+		}
 		// Short limits by default; the handlers that move files extend them.
 		rc := http.NewResponseController(w)
 		rc.SetReadDeadline(time.Now().Add(30 * time.Second))
@@ -206,7 +218,7 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 	}
 	undo()
 	s.sessions.drop(r)
-	cookie, sess := s.sessions.create()
+	cookie, sess := s.sessions.create(client)
 	s.setCookie(w, cookie, 0)
 	slog.Info("login", "client", client)
 	reply(w, http.StatusOK, s.sessionInfo(sess))
@@ -219,8 +231,10 @@ func (s *server) setCookie(w http.ResponseWriter, value string, maxAge int) {
 	})
 }
 
-func (s *server) logout(w http.ResponseWriter, r *http.Request, _ *session) {
+func (s *server) logout(w http.ResponseWriter, r *http.Request, sess *session) {
 	s.sessions.drop(r)
+	s.store.abandon(sess.id)
+	s.store.cleanup()
 	s.setCookie(w, "", -1)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -243,7 +257,7 @@ func (s *server) begin(w http.ResponseWriter, r *http.Request, sess *session) {
 		fail(w, http.StatusBadRequest, "the encryption settings changed, reload the page")
 		return
 	}
-	u, err := s.store.begin(sess.id, in.Destination, in.Name, in.Envelope, in.Size)
+	u, err := s.store.begin(s.client.of(r), sess.id, in.Destination, in.Name, in.Envelope, in.Size)
 	if err != nil {
 		failWith(w, err)
 		return
@@ -257,13 +271,12 @@ func (s *server) chunk(w http.ResponseWriter, r *http.Request, sess *session) {
 		failWith(w, errBadChunk)
 		return
 	}
-	select {
-	case s.chunks <- struct{}{}:
-		defer func() { <-s.chunks }()
-	default:
+	client := s.client.of(r)
+	if !s.chunks.take(client) {
 		failWith(w, errTooMany)
 		return
 	}
+	defer s.chunks.release(client)
 	body := &movingReader{r.Body, http.NewResponseController(w), time.Now().Add(chunkTimeout)}
 	err = s.store.writeChunk(sess.id, r.PathValue("id"), n, strings.ToLower(r.Header.Get("X-Chunk-SHA256")), body)
 	http.NewResponseController(w).SetWriteDeadline(time.Now().Add(stallTimeout))
@@ -340,6 +353,33 @@ func (s *server) fetchDelete(w http.ResponseWriter, r *http.Request, dest string
 	}
 	slog.Info("file fetched and deleted", "id", r.PathValue("id"), "destination", dest)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// slots limits pieces received at the same time, in total and per client.
+type slots struct {
+	mu    sync.Mutex
+	total int
+	used  map[string]int
+}
+
+func (s *slots) take(client string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.total >= maxChunkConns || s.used[client] >= chunksPerIP {
+		return false
+	}
+	s.total++
+	s.used[client]++
+	return true
+}
+
+func (s *slots) release(client string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.total--
+	if s.used[client]--; s.used[client] == 0 {
+		delete(s.used, client)
+	}
 }
 
 // movingReader and movingWriter allow long transfers but drop stalled ones.
